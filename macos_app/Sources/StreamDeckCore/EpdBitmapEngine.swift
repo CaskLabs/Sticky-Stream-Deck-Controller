@@ -14,7 +14,7 @@ public enum EpdBitmapError: LocalizedError {
         case .invalidImage:
             return "Could not decode or render the selected image."
         case .invalidHeaderFormat:
-            return "StreamDeck_Bitmap.h does not contain 48,000 hex byte entries."
+            return "StreamDeck_Bitmap.h must define image_g1650_bits with exactly 48,000 hex byte entries."
         case .invalidBufferSize(let expected, let actual):
             return "Invalid EPD buffer size: expected \(expected) bytes, got \(actual)."
         case .exportFailed(let reason):
@@ -53,33 +53,52 @@ public enum EpdBitmapEngine {
         CGRect(x: 638, y: 325, width: 147, height: 141)
     ]
 
-    /// Parses 48,000 raw EPD bytes from a StreamDeck_Bitmap.h file string.
+    /// Strictly parses the `image_g1650_bits` array initializer from a StreamDeck_Bitmap.h file.
+    /// Skips C/C++ comments and requires exactly 48,000 valid 8-bit hex literals (`0x00`..`0xff`).
     public static func parseHeaderBytes(from headerText: String) -> Data? {
-        let searchSlice: Substring
-        if let braceIndex = headerText.firstIndex(of: "{") {
-            searchSlice = headerText[braceIndex...]
-        } else {
-            searchSlice = headerText[...]
+        guard let symbolRange = headerText.range(of: "image_g1650_bits") else {
+            return nil
         }
 
-        let utf8 = Array(searchSlice.utf8)
+        let afterSymbol = headerText[symbolRange.upperBound...]
+        guard let openBrace = afterSymbol.firstIndex(of: "{") else {
+            return nil
+        }
+
+        let afterOpen = headerText.index(after: openBrace)
+        let strippedBody = stripCommentsUntilClosingBrace(in: headerText[afterOpen...])
+        guard let body = strippedBody else {
+            return nil
+        }
+
         var bytes = [UInt8]()
         bytes.reserveCapacity(byteCount)
 
-        var i = 0
-        let count = utf8.count
-        while i + 3 < count && bytes.count < byteCount {
-            if utf8[i] == 0x30 && (utf8[i + 1] == 0x78 || utf8[i + 1] == 0x58) { // "0x" or "0X"
-                if let hi = hexValue(utf8[i + 2]), let lo = hexValue(utf8[i + 3]) {
-                    bytes.append((hi << 4) | lo)
-                    i += 4
-                    continue
-                }
+        for rawToken in body.split(separator: ",") {
+            let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if token.isEmpty {
+                continue
             }
-            i += 1
+
+            let lower = token.lowercased()
+            guard lower.hasPrefix("0x") else {
+                return nil
+            }
+            let hexPart = lower.dropFirst(2)
+            guard (1...2).contains(hexPart.count),
+                  let value = UInt8(hexPart, radix: 16) else {
+                return nil
+            }
+
+            bytes.append(value)
+            if bytes.count > byteCount {
+                return nil
+            }
         }
 
-        guard bytes.count == byteCount else { return nil }
+        guard bytes.count == byteCount else {
+            return nil
+        }
         return Data(bytes)
     }
 
@@ -281,6 +300,59 @@ public enum EpdBitmapEngine {
 
     // MARK: - Private Helpers
 
+    private static func stripCommentsUntilClosingBrace(in text: Substring) -> String? {
+        let chars = Array(text)
+        var result = ""
+        result.reserveCapacity(min(chars.count, 300_000))
+
+        var i = 0
+        let count = chars.count
+        var inLineComment = false
+        var inBlockComment = false
+
+        while i < count {
+            let c = chars[i]
+            if inLineComment {
+                if c == "\n" {
+                    inLineComment = false
+                    result.append(c)
+                }
+                i += 1
+                continue
+            }
+            if inBlockComment {
+                if c == "*" && i + 1 < count && chars[i + 1] == "/" {
+                    inBlockComment = false
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+
+            if c == "/" && i + 1 < count {
+                if chars[i + 1] == "/" {
+                    inLineComment = true
+                    i += 2
+                    continue
+                } else if chars[i + 1] == "*" {
+                    inBlockComment = true
+                    i += 2
+                    continue
+                }
+            }
+
+            if c == "}" {
+                return result
+            }
+
+            result.append(c)
+            i += 1
+        }
+
+        return nil
+    }
+
     private static func renderTo800x480RGBA(_ source: CGImage) -> [UInt8]? {
         var rgba = [UInt8](repeating: 255, count: width * height * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -329,14 +401,5 @@ public enum EpdBitmapEngine {
             shouldInterpolate: false,
             intent: .defaultIntent
         )
-    }
-
-    private static func hexValue(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 0x30...0x39: return byte - 0x30 // '0'...'9'
-        case 0x41...0x46: return byte - 0x41 + 10 // 'A'...'F'
-        case 0x61...0x66: return byte - 0x61 + 10 // 'a'...'f'
-        default: return nil
-        }
     }
 }

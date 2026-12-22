@@ -31,7 +31,8 @@ public enum SerialCommand: Equatable, Sendable {
 }
 
 public enum SerialIncomingEvent: Equatable, Sendable {
-    case buttonPressed(buttonNumber: Int, label: String?)
+    case buttonPressed(buttonNumber: Int, label: String)
+    case firmwareIdentified(String)
     case readyForBitmap
     case bitmapUploadSuccess
     case commandError(String)
@@ -39,34 +40,52 @@ public enum SerialIncomingEvent: Equatable, Sendable {
 }
 
 public enum SerialProtocol {
+    private static let buttonPrefix = "[StreamDeck] Button "
+    private static let buttonSuffix = ") pressed"
+
     public static func parseLine(_ rawLine: String) -> SerialIncomingEvent? {
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return nil }
 
-        if line.contains("[CMD] READY_FOR_BITMAP") {
+        if line == "[CMD] READY_FOR_BITMAP" {
             return .readyForBitmap
         }
-        if line.contains("[CMD] BITMAP_UPLOAD_SUCCESS") {
+        if line == "[CMD] BITMAP_UPLOAD_SUCCESS" {
             return .bitmapUploadSuccess
         }
-        if let errorRange = line.range(of: "[CMD] ERROR:") {
-            let message = line[errorRange.upperBound...].trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("[CMD] ERROR:") {
+            let message = line.dropFirst("[CMD] ERROR:".count).trimmingCharacters(in: .whitespaces)
             return .commandError(message.isEmpty ? line : message)
         }
 
-        if let markerRange = line.range(of: "[StreamDeck] Button ") {
-            let suffix = line[markerRange.upperBound...]
-            let digits = suffix.prefix { $0.isNumber }
-            if let buttonNumber = Int(digits), (1...AppConfig.buttonCount).contains(buttonNumber) {
-                var label: String?
-                if let openParen = suffix.firstIndex(of: "("),
-                   let closeParen = suffix[openParen...].firstIndex(of: ")"),
-                   openParen < closeParen {
-                    let inside = suffix[suffix.index(after: openParen)..<closeParen]
-                    label = String(inside)
+        // Strict firmware button trigger format:
+        // "[StreamDeck] Button <1..15> (<Name>) pressed"
+        if line.hasPrefix(buttonPrefix) && line.hasSuffix(buttonSuffix) {
+            let innerStart = line.index(line.startIndex, offsetBy: buttonPrefix.count)
+            let innerEnd = line.index(line.endIndex, offsetBy: -buttonSuffix.count)
+            if innerStart < innerEnd {
+                let body = line[innerStart..<innerEnd]
+                if let splitRange = body.range(of: " (") {
+                    let numPart = body[..<splitRange.lowerBound]
+                    let labelPart = body[splitRange.upperBound...]
+                    if !numPart.isEmpty,
+                       numPart.allSatisfy(\.isASCII),
+                       numPart.allSatisfy(\.isNumber),
+                       let buttonNumber = Int(numPart),
+                       (1...AppConfig.buttonCount).contains(buttonNumber),
+                       !labelPart.isEmpty {
+                        return .buttonPressed(buttonNumber: buttonNumber, label: String(labelPart))
+                    }
                 }
-                return .buttonPressed(buttonNumber: buttonNumber, label: label)
             }
+        }
+
+        // Firmware identification banners from HELP output or boot header
+        if line == "--- Stream Deck Serial Commands ---" ||
+            line.contains("Seeed Studio reTerminal Sticky - Stream Deck") ||
+            line == "[StreamDeck] System Ready. Touch any button to trigger action." ||
+            (line.hasPrefix("UPLOAD_BITMAP") && line.contains("48KB")) {
+            return .firmwareIdentified(line)
         }
 
         return .hardwareLog(line)

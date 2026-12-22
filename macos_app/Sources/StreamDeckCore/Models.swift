@@ -93,8 +93,8 @@ public struct ButtonConfig: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(Int.self, forKey: .id) ?? 1
-        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Button #\(id)"
+        self.id = try container.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? (id > 0 ? "Button #\(id)" : "Unnamed")
         if let rawType = try container.decodeIfPresent(String.self, forKey: .actionType),
            let parsedType = ActionType(rawValue: rawType) {
             self.actionType = parsedType
@@ -132,6 +132,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var lastSerialPort: String
     public var minimizeToTray: Bool
     public var showNotifications: Bool
+    public var useCustomImage: Bool
     public var customImagePath: String
     public var buttons: [ButtonConfig]
 
@@ -140,6 +141,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         lastSerialPort: String = "AUTO",
         minimizeToTray: Bool = true,
         showNotifications: Bool = false,
+        useCustomImage: Bool = false,
         customImagePath: String = "",
         buttons: [ButtonConfig] = []
     ) {
@@ -147,6 +149,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.lastSerialPort = lastSerialPort
         self.minimizeToTray = minimizeToTray
         self.showNotifications = showNotifications
+        self.useCustomImage = useCustomImage
         self.customImagePath = customImagePath
         self.buttons = buttons
         normalizeButtons()
@@ -158,6 +161,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case lastComPort
         case minimizeToTray
         case showNotifications
+        case useCustomImage
         case customImagePath
         case buttons
     }
@@ -175,7 +179,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
         self.minimizeToTray = try container.decodeIfPresent(Bool.self, forKey: .minimizeToTray) ?? true
         self.showNotifications = try container.decodeIfPresent(Bool.self, forKey: .showNotifications) ?? false
-        self.customImagePath = try container.decodeIfPresent(String.self, forKey: .customImagePath) ?? ""
+        let decodedPath = try container.decodeIfPresent(String.self, forKey: .customImagePath) ?? ""
+        self.customImagePath = decodedPath
+        if let explicitUseCustom = try container.decodeIfPresent(Bool.self, forKey: .useCustomImage) {
+            self.useCustomImage = explicitUseCustom
+        } else {
+            self.useCustomImage = !decodedPath.isEmpty
+        }
         self.buttons = try container.decodeIfPresent([ButtonConfig].self, forKey: .buttons) ?? []
         normalizeButtons()
     }
@@ -186,24 +196,35 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try container.encode(lastSerialPort, forKey: .lastSerialPort)
         try container.encode(minimizeToTray, forKey: .minimizeToTray)
         try container.encode(showNotifications, forKey: .showNotifications)
+        try container.encode(useCustomImage, forKey: .useCustomImage)
         try container.encode(customImagePath, forKey: .customImagePath)
         try container.encode(buttons, forKey: .buttons)
     }
 
+    /// Normalizes the button array to exactly 15 entries keyed by unique valid IDs (1...15).
+    /// Missing button IDs receive clean empty placeholders rather than duplicating adjacent buttons.
     public mutating func normalizeButtons() {
+        var byID: [Int: ButtonConfig] = [:]
+        for button in buttons where (1...Self.buttonCount).contains(button.id) {
+            if byID[button.id] == nil {
+                byID[button.id] = button
+            }
+        }
+
         var normalized: [ButtonConfig] = []
         normalized.reserveCapacity(Self.buttonCount)
 
-        for index in 0..<Self.buttonCount {
-            let expectedID = index + 1
-            if let existing = buttons.first(where: { $0.id == expectedID }) {
+        for expectedID in 1...Self.buttonCount {
+            if let existing = byID[expectedID] {
                 normalized.append(existing)
-            } else if index < buttons.count {
-                var fallback = buttons[index]
-                fallback.id = expectedID
-                normalized.append(fallback)
             } else {
-                normalized.append(ButtonConfig(id: expectedID, name: "Button #\(expectedID)", actionType: .launchApp))
+                normalized.append(
+                    ButtonConfig(
+                        id: expectedID,
+                        name: "Button #\(expectedID)",
+                        actionType: .launchApp
+                    )
+                )
             }
         }
 
@@ -236,6 +257,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
             lastSerialPort: "AUTO",
             minimizeToTray: true,
             showNotifications: false,
+            useCustomImage: false,
             customImagePath: "",
             buttons: defaultButtons
         )

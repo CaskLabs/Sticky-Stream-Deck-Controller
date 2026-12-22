@@ -1,11 +1,13 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import IOKit.hidsystem
 
-public enum ActionExecutionError: LocalizedError {
+public enum ActionExecutionError: LocalizedError, Equatable {
     case emptyTarget(String)
     case invalidURL(String)
+    case invalidWorkingDirectory(String)
     case unsupportedMediaAction(String)
     case launchFailed(String)
 
@@ -15,11 +17,56 @@ public enum ActionExecutionError: LocalizedError {
             return "Button \"\(buttonName)\" has no target configured."
         case .invalidURL(let urlString):
             return "Invalid URL: \(urlString)"
+        case .invalidWorkingDirectory(let path):
+            return "Working directory does not exist or is not a folder: \(path)"
         case .unsupportedMediaAction(let action):
             return "Unsupported media shortcut: \(action)"
         case .launchFailed(let message):
             return message
         }
+    }
+}
+
+/// Thread-safe bounded byte accumulator used to drain process stderr without pipe deadlocks.
+private final class BoundedDataAccumulator {
+    private let lock = NSLock()
+    private let maxBytes: Int
+    private var storage = Data()
+    private var truncated = false
+
+    init(maxBytes: Int = 16_384) {
+        self.maxBytes = maxBytes
+    }
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let remaining = maxBytes - storage.count
+        if remaining > 0 {
+            if chunk.count <= remaining {
+                storage.append(chunk)
+            } else {
+                storage.append(chunk.prefix(remaining))
+                truncated = true
+            }
+        } else {
+            truncated = true
+        }
+    }
+
+    func snapshotText() -> String {
+        lock.lock()
+        let data = storage
+        let wasTruncated = truncated
+        lock.unlock()
+
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if wasTruncated {
+            return text.isEmpty ? "[stderr truncated]" : "\(text) [stderr truncated]"
+        }
+        return text
     }
 }
 
@@ -38,6 +85,38 @@ public final class ActionExecutor {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
+    }
+
+    /// Normalizes a user-entered URL string while preserving both `scheme://...` and
+    /// opaque custom schemes such as `mailto:user@example.com` or `tel:+49123456`.
+    public static func normalizeURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.contains("://") {
+            return URL(string: trimmed)
+        }
+
+        if let components = URLComponents(string: trimmed),
+           let scheme = components.scheme,
+           isValidURLScheme(scheme) {
+            let afterSchemeIndex = trimmed.index(trimmed.startIndex, offsetBy: scheme.count + 1)
+            let remainder = trimmed[afterSchemeIndex...]
+            // Distinguish `localhost:3000/path` (host:port) from opaque schemes like `mailto:a@b`.
+            let looksLikeHostPort = remainder.first?.isNumber == true && !["tel", "sms"].contains(scheme.lowercased())
+            if !looksLikeHostPort, let directURL = URL(string: trimmed) {
+                return directURL
+            }
+        }
+
+        return URL(string: "https://\(trimmed)")
+    }
+
+    private static func isValidURLScheme(_ scheme: String) -> Bool {
+        guard let first = scheme.first, first.isASCII && first.isLetter else { return false }
+        return scheme.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == ".")
+        }
     }
 
     public func execute(_ button: ButtonConfig, completion: @escaping (Result<String, Error>) -> Void) {
@@ -77,6 +156,8 @@ public final class ActionExecutor {
                     NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
                         if let error {
                             completion(.failure(ActionExecutionError.launchFailed(error.localizedDescription)))
+                        } else if !expandedWorkDir.isEmpty {
+                            completion(.success("Launched \(appURL.lastPathComponent) (note: working directory is not applied to .app bundles)"))
                         } else {
                             completion(.success("Launched \(appURL.lastPathComponent)"))
                         }
@@ -85,15 +166,25 @@ public final class ActionExecutor {
                 return
             }
 
+            let workingDirURL: URL?
+            do {
+                workingDirURL = try self.validatedWorkingDirectoryURL(expandedWorkDir)
+            } catch {
+                completion(.failure(error))
+                return
+            }
+
             let fileManager = FileManager.default
             var isDir: ObjCBool = false
             if fileManager.fileExists(atPath: expandedTarget, isDirectory: &isDir) {
                 let targetURL = URL(fileURLWithPath: expandedTarget)
                 if !isDir.boolValue && fileManager.isExecutableFile(atPath: expandedTarget) {
-                    self.runExecutable(
-                        url: targetURL,
+                    self.runProcessWithBoundedStderr(
+                        executableURL: targetURL,
                         arguments: args,
-                        workingDir: expandedWorkDir,
+                        workingDirectoryURL: workingDirURL,
+                        successMessage: "Launched \(targetURL.lastPathComponent)",
+                        failurePrefix: "Failed to launch \(targetURL.lastPathComponent)",
                         completion: completion
                     )
                 } else {
@@ -114,10 +205,12 @@ public final class ActionExecutor {
                 openArgs.append("--args")
                 openArgs.append(contentsOf: args)
             }
-            self.runExecutable(
-                url: URL(fileURLWithPath: "/usr/bin/open"),
+            self.runProcessWithBoundedStderr(
+                executableURL: URL(fileURLWithPath: "/usr/bin/open"),
                 arguments: openArgs,
-                workingDir: expandedWorkDir,
+                workingDirectoryURL: workingDirURL,
+                successMessage: "Launched \(expandedTarget)",
+                failurePrefix: "Failed to launch \(expandedTarget)",
                 completion: completion
             )
         }
@@ -157,9 +250,8 @@ public final class ActionExecutor {
             return
         }
 
-        let normalized = raw.contains("://") ? raw : "https://\(raw)"
-        guard let url = URL(string: normalized) else {
-            completion(.failure(ActionExecutionError.invalidURL(normalized)))
+        guard let url = Self.normalizeURL(raw) else {
+            completion(.failure(ActionExecutionError.invalidURL(raw)))
             return
         }
 
@@ -267,27 +359,14 @@ public final class ActionExecutor {
 
     private func runAppleScript(_ script: String, label: String, completion: @escaping (Result<String, Error>) -> Void) {
         workQueue.async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script]
-
-            let errPipe = Pipe()
-            process.standardError = errPipe
-            process.standardOutput = Pipe()
-
-            do {
-                try process.run()
-                process.waitUntilExit()
-                if process.terminationStatus == 0 {
-                    completion(.success("Triggered \(label)"))
-                } else {
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errMsg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    completion(.failure(ActionExecutionError.launchFailed(errMsg.isEmpty ? "osascript exited with status \(process.terminationStatus)" : errMsg)))
-                }
-            } catch {
-                completion(.failure(error))
-            }
+            self.runProcessWithBoundedStderr(
+                executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
+                arguments: ["-e", script],
+                workingDirectoryURL: nil,
+                successMessage: "Triggered \(label)",
+                failurePrefix: "AppleScript failed for \(label)",
+                completion: completion
+            )
         }
     }
 
@@ -305,69 +384,114 @@ public final class ActionExecutor {
         let workingDir = expandPath(button.workingDir.trimmingCharacters(in: .whitespacesAndNewlines))
 
         workQueue.async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            process.arguments = ["-lc", commandLine]
-
-            if !workingDir.isEmpty && FileManager.default.fileExists(atPath: workingDir) {
-                process.currentDirectoryURL = URL(fileURLWithPath: workingDir)
-            }
-
-            let errPipe = Pipe()
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = errPipe
-
+            let workingDirURL: URL?
             do {
-                try process.run()
-                process.terminationHandler = { finished in
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if finished.terminationStatus == 0 {
-                        completion(.success("Command completed: \(commandLine)"))
-                    } else {
-                        let detail = errText.isEmpty ? "exit code \(finished.terminationStatus)" : errText
-                        completion(.failure(ActionExecutionError.launchFailed("Command failed (\(detail))")))
-                    }
-                }
+                workingDirURL = try self.validatedWorkingDirectoryURL(workingDir)
             } catch {
                 completion(.failure(error))
+                return
+            }
+
+            self.runProcessWithBoundedStderr(
+                executableURL: URL(fileURLWithPath: "/bin/zsh"),
+                arguments: ["-lc", commandLine],
+                workingDirectoryURL: workingDirURL,
+                successMessage: "Command completed: \(commandLine)",
+                failurePrefix: "Command failed",
+                completion: completion
+            )
+        }
+    }
+
+    // MARK: - Process Runner (Deadlock-Free Bounded Stderr Drain)
+
+    private func runProcessWithBoundedStderr(
+        executableURL: URL,
+        arguments: [String],
+        workingDirectoryURL: URL?,
+        successMessage: String,
+        failurePrefix: String,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        if let workingDirectoryURL {
+            process.currentDirectoryURL = workingDirectoryURL
+        }
+
+        let errPipe = Pipe()
+        let readHandle = errPipe.fileHandleForReading
+        let writeHandle = errPipe.fileHandleForWriting
+        let accumulator = BoundedDataAccumulator(maxBytes: 16_384)
+
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errPipe
+
+        // Drain stderr continuously while the child runs so verbose output never fills the pipe buffer.
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                accumulator.append(chunk)
+            }
+        }
+
+        // Install terminationHandler BEFORE calling process.run().
+        process.terminationHandler = { finished in
+            readHandle.readabilityHandler = nil
+            Self.drainNonBlocking(fileDescriptor: readHandle.fileDescriptor, into: accumulator)
+            try? readHandle.close()
+
+            if finished.terminationStatus == 0 {
+                completion(.success(successMessage))
+            } else {
+                let errText = accumulator.snapshotText()
+                let detail = errText.isEmpty ? "exit code \(finished.terminationStatus)" : errText
+                completion(.failure(ActionExecutionError.launchFailed("\(failurePrefix) (\(detail))")))
+            }
+        }
+
+        do {
+            try process.run()
+            // Close the parent's copy of the write end so EOF arrives when the child closes stderr.
+            try? writeHandle.close()
+        } catch {
+            readHandle.readabilityHandler = nil
+            try? writeHandle.close()
+            try? readHandle.close()
+            completion(.failure(error))
+        }
+    }
+
+    /// Reads any already-buffered bytes from a pipe fd without blocking on inherited grandchild fds.
+    private static func drainNonBlocking(fileDescriptor: Int32, into accumulator: BoundedDataAccumulator) {
+        guard fileDescriptor >= 0 else { return }
+        let flags = Darwin.fcntl(fileDescriptor, F_GETFL)
+        if flags != -1 {
+            _ = Darwin.fcntl(fileDescriptor, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = Darwin.read(fileDescriptor, &buf, buf.count)
+            if count > 0 {
+                accumulator.append(Data(buf[0..<count]))
+            } else {
+                break
             }
         }
     }
 
-    private func runExecutable(
-        url: URL,
-        arguments: [String],
-        workingDir: String,
-        completion: @escaping (Result<String, Error>) -> Void
-    ) {
-        let process = Process()
-        process.executableURL = url
-        process.arguments = arguments
-
-        if !workingDir.isEmpty && FileManager.default.fileExists(atPath: workingDir) {
-            process.currentDirectoryURL = URL(fileURLWithPath: workingDir)
+    private func validatedWorkingDirectoryURL(_ expandedPath: String) throws -> URL? {
+        guard !expandedPath.isEmpty else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir), isDir.boolValue else {
+            throw ActionExecutionError.invalidWorkingDirectory(expandedPath)
         }
-
-        let errPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
-
-        do {
-            try process.run()
-            process.terminationHandler = { finished in
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                if finished.terminationStatus == 0 {
-                    completion(.success("Launched \(url.lastPathComponent)"))
-                } else {
-                    let detail = errText.isEmpty ? "exit code \(finished.terminationStatus)" : errText
-                    completion(.failure(ActionExecutionError.launchFailed("Failed to launch \(url.lastPathComponent): \(detail)")))
-                }
-            }
-        } catch {
-            completion(.failure(error))
-        }
+        return URL(fileURLWithPath: expandedPath, isDirectory: true)
     }
 
     private func expandPath(_ path: String) -> String {
