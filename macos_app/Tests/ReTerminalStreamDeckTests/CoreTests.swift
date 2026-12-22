@@ -133,7 +133,12 @@ final class CoreTests: XCTestCase {
         )
         XCTAssertEqual(
             SerialProtocol.parseLine("--- Stream Deck Serial Commands ---"),
-            .firmwareIdentified("--- Stream Deck Serial Commands ---")
+            .firmwareHelpBanner("--- Stream Deck Serial Commands ---")
+        )
+        // Boot banners alone must not satisfy HELP verification.
+        XCTAssertEqual(
+            SerialProtocol.parseLine("Seeed Studio reTerminal Sticky - Stream Deck"),
+            .hardwareLog("Seeed Studio reTerminal Sticky - Stream Deck")
         )
         XCTAssertEqual(
             SerialProtocol.parseLine("[CMD] READY_FOR_BITMAP"),
@@ -168,11 +173,15 @@ final class CoreTests: XCTestCase {
 
     func testNormalizeURLSupportsOpaqueAndStandardSchemes() {
         XCTAssertEqual(ActionExecutor.normalizeURL("mailto:user@example.com")?.absoluteString, "mailto:user@example.com")
+        XCTAssertEqual(ActionExecutor.normalizeURL("mailto:123@example.com")?.absoluteString, "mailto:123@example.com")
         XCTAssertEqual(ActionExecutor.normalizeURL("tel:+49123456")?.absoluteString, "tel:+49123456")
+        XCTAssertEqual(ActionExecutor.normalizeURL("tel:12345")?.absoluteString, "tel:12345")
+        XCTAssertEqual(ActionExecutor.normalizeURL("custom:9999")?.absoluteString, "custom:9999")
         XCTAssertEqual(ActionExecutor.normalizeURL("obsidian://open?vault=Notes")?.absoluteString, "obsidian://open?vault=Notes")
         XCTAssertEqual(ActionExecutor.normalizeURL("https://github.com")?.absoluteString, "https://github.com")
         XCTAssertEqual(ActionExecutor.normalizeURL("github.com/seeed")?.absoluteString, "https://github.com/seeed")
         XCTAssertEqual(ActionExecutor.normalizeURL("localhost:3000/test")?.absoluteString, "https://localhost:3000/test")
+        XCTAssertEqual(ActionExecutor.normalizeURL("example.com:8080/api")?.absoluteString, "https://example.com:8080/api")
     }
 
     func testShellCommandLargeStderrDoesNotDeadlock() {
@@ -314,15 +323,21 @@ final class CoreTests: XCTestCase {
         let extraByteHeader = validHeader.replacingOccurrences(of: "};", with: ", 0x00};")
         XCTAssertNil(EpdBitmapEngine.parseHeaderBytes(from: extraByteHeader))
 
-        // Unrelated symbol name must be rejected
-        let wrongSymbolHeader = validHeader.replacingOccurrences(of: "image_g1650_bits", with: "other_array")
+        // Unrelated or longer symbol names must be rejected
+        let wrongSymbolHeader = validHeader.replacingOccurrences(of: "image_g1650_bits", with: "my_image_g1650_bits")
         XCTAssertNil(EpdBitmapEngine.parseHeaderBytes(from: wrongSymbolHeader))
 
-        // Hex bytes inside comments must be ignored
-        let commentedHeader = validHeader.replacingOccurrences(
-            of: "static const unsigned char PROGMEM image_g1650_bits[48000] = {",
-            with: "static const unsigned char PROGMEM image_g1650_bits[48000] = { // 0xde 0xad\n/* 0xbe, 0xef */"
-        )
+        // Interior empty tokens must be rejected
+        let emptyTokenHeader = validHeader.replacingOccurrences(of: "0xa5, 0xa5", with: "0xa5, , 0xa5", options: [], range: validHeader.range(of: "0xa5, 0xa5"))
+        XCTAssertNil(EpdBitmapEngine.parseHeaderBytes(from: emptyTokenHeader))
+
+        // Hex bytes inside CRLF line comments and block comments must be ignored
+        let commentedHeader = validHeader
+            .replacingOccurrences(of: "\n", with: "\r\n")
+            .replacingOccurrences(
+                of: "static const unsigned char PROGMEM image_g1650_bits[48000] = {",
+                with: "// fake image_g1650_bits[48000] = { 0x00 }\r\nstatic const unsigned char PROGMEM image_g1650_bits[48000] = { // 0xde 0xad\r\n/* 0xbe, 0xef */"
+            )
         XCTAssertEqual(EpdBitmapEngine.parseHeaderBytes(from: commentedHeader), validBytes)
     }
 
@@ -336,16 +351,11 @@ final class CoreTests: XCTestCase {
         }
 
         let manager = SerialPortManager()
-        var receivedEvents: [SerialIncomingEvent] = []
-        let eventLock = NSLock()
 
         let buttonExp = expectation(description: "Fragmented button line parsed without dropping connection")
         let disconnectExp = expectation(description: "Master close triggers disconnect")
 
         manager.onEventReceived = { event in
-            eventLock.lock()
-            receivedEvents.append(event)
-            eventLock.unlock()
             if case .buttonPressed(3, "Autodesk / CAD") = event {
                 buttonExp.fulfill()
             }
@@ -380,6 +390,9 @@ final class CoreTests: XCTestCase {
         manager.disconnect()
         wait(for: [disconnectExp], timeout: 2.0)
 
+        // Clear callback before reconnect/teardown so disconnectExp is not over-fulfilled.
+        manager.onConnectionChanged = nil
+
         let reconnectExp = expectation(description: "Reconnected cleanly after TIOCEXCL release")
         manager.connect(to: pty.slavePath, verifyFirmware: false) { result in
             if case .failure(let error) = result {
@@ -392,26 +405,40 @@ final class CoreTests: XCTestCase {
         manager.disconnect()
     }
 
-    func testPTYFirmwareVerificationRejectsSilentDeviceAndAcceptsStickyHelp() throws {
-        // 1. Silent non-Sticky device must fail verification
-        let silentPTY = try openPseudoTerminal()
-        defer { Darwin.close(silentPTY.masterFD) }
+    func testPTYFirmwareVerificationRejectsRogueButtonWithoutHelpAndAcceptsStickyHelp() throws {
+        // 1. Rogue/unrelated device emitting a button line WITHOUT answering HELP must fail
+        //    verification and NEVER forward button events (regression test for H1).
+        let roguePTY = try openPseudoTerminal()
+        defer { Darwin.close(roguePTY.masterFD) }
 
         let manager = SerialPortManager()
-        let failExp = expectation(description: "Silent serial device fails firmware verification")
-        manager.connect(to: silentPTY.slavePath, verifyFirmware: true, verificationTimeout: 0.4) { result in
+        manager.onEventReceived = { event in
+            if case .buttonPressed = event {
+                XCTFail("Unverified device must never forward buttonPressed events")
+            }
+        }
+
+        DispatchQueue.global().async {
+            if self.readLineFromFD(roguePTY.masterFD, timeoutSeconds: 1.0) != nil {
+                self.writeToFD(roguePTY.masterFD, Data("[StreamDeck] Button 1 (Discord) pressed\n".utf8))
+            }
+        }
+
+        let failExp = expectation(description: "Rogue device fails firmware verification")
+        manager.connect(to: roguePTY.slavePath, verifyFirmware: true, verificationTimeout: 0.45) { result in
             switch result {
             case .success:
-                XCTFail("Silent device must not pass firmware verification")
+                XCTFail("Device that does not answer HELP must not pass verification")
             case .failure(let error):
-                XCTAssertEqual(error as? SerialPortError, .firmwareVerificationFailed(path: silentPTY.slavePath))
+                XCTAssertEqual(error as? SerialPortError, .firmwareVerificationFailed(path: roguePTY.slavePath))
             }
             failExp.fulfill()
         }
         wait(for: [failExp], timeout: 2.0)
         XCTAssertFalse(manager.isConnected)
+        manager.onEventReceived = nil
 
-        // 2. Simulated Sticky firmware responds to HELP and passes verification
+        // 2. Simulated Sticky firmware responds to HELP and passes verification without deadlock.
         let stickyPTY = try openPseudoTerminal()
         defer { Darwin.close(stickyPTY.masterFD) }
 
@@ -456,6 +483,24 @@ final class CoreTests: XCTestCase {
                 uploadExp.fulfill()
             }
             wait(for: [uploadExp], timeout: 2.0)
+
+            // H4 regression: per-port recovery cooldown persists even across reconnect after missing READY.
+            manager.disconnect()
+            let reconnExp = expectation(description: "reconnect case 1")
+            manager.connect(to: pty.slavePath, verifyFirmware: false) { _ in reconnExp.fulfill() }
+            wait(for: [reconnExp], timeout: 2.0)
+
+            let cooldownExp = expectation(description: "command blocked during per-port recovery cooldown")
+            manager.sendCommand(.beep) { result in
+                if case .failure(let error) = result,
+                   case .deviceSyncCooldown = error as? SerialPortError {
+                    // Expected cooldown protection
+                } else {
+                    XCTFail("Expected deviceSyncCooldown after interrupted upload, got \(result)")
+                }
+                cooldownExp.fulfill()
+            }
+            wait(for: [cooldownExp], timeout: 2.0)
             manager.disconnect()
         }
 
@@ -499,26 +544,27 @@ final class CoreTests: XCTestCase {
             manager.connect(to: pty.slavePath, verifyFirmware: false) { _ in connExp.fulfill() }
             wait(for: [connExp], timeout: 2.0)
 
-            var receivedPayload = Data()
             let simExp = expectation(description: "simulated firmware receives exact 48KB")
 
             DispatchQueue.global().async {
                 if let header = self.readLineFromFD(pty.masterFD, timeoutSeconds: 2.0) {
                     XCTAssertTrue(header.hasPrefix("UPLOAD_BITMAP"))
                     self.writeToFD(pty.masterFD, Data("[CMD] READY_FOR_BITMAP\n".utf8))
-                    receivedPayload = self.readExactFromFD(pty.masterFD, count: EpdBitmapEngine.byteCount, timeoutSeconds: 5.0)
+                    let received = self.readExactFromFD(pty.masterFD, count: EpdBitmapEngine.byteCount, timeoutSeconds: 5.0)
+                    XCTAssertEqual(received, payload)
                     self.writeToFD(pty.masterFD, Data("[CMD] BITMAP_UPLOAD_SUCCESS\n".utf8))
+                } else {
+                    XCTFail("Did not receive UPLOAD_BITMAP header")
                 }
                 simExp.fulfill()
             }
 
             let uploadExp = expectation(description: "upload succeeds")
             let concurrentCmdExp = expectation(description: "concurrent command rejected while uploading")
-            var sentConcurrentCheck = false
+            let concurrentCheckOnce = OnceFlag()
 
             manager.uploadBitmap(payload, chunkSize: 512, chunkDelayMicroseconds: 500, readyTimeout: 2.0, ackTimeout: 2.0, onProgress: { _ in
-                if !sentConcurrentCheck {
-                    sentConcurrentCheck = true
+                if concurrentCheckOnce.tryAcquire() {
                     manager.sendCommand(.beep) { cmdResult in
                         if case .failure(let error) = cmdResult {
                             XCTAssertEqual(error as? SerialPortError, .alreadyUploading)
@@ -536,7 +582,6 @@ final class CoreTests: XCTestCase {
             }
 
             wait(for: [simExp, concurrentCmdExp, uploadExp], timeout: 8.0)
-            XCTAssertEqual(receivedPayload, payload)
             manager.disconnect()
         }
 
@@ -584,10 +629,9 @@ final class CoreTests: XCTestCase {
             }
 
             let cancelExp = expectation(description: "disconnect cancels upload cleanly")
-            var triggeredDisconnect = false
+            let disconnectOnce = OnceFlag()
             manager.uploadBitmap(payload, chunkSize: 512, chunkDelayMicroseconds: 2_000, readyTimeout: 1.0, ackTimeout: 1.0, onProgress: { _ in
-                if !triggeredDisconnect {
-                    triggeredDisconnect = true
+                if disconnectOnce.tryAcquire() {
                     manager.disconnect()
                 }
             }) { result in
@@ -603,6 +647,19 @@ final class CoreTests: XCTestCase {
     }
 
     // MARK: - Test Helpers
+
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fired = false
+
+        func tryAcquire() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if fired { return false }
+            fired = true
+            return true
+        }
+    }
 
     private func makeTestCGImage(rgba: [UInt8], width: Int, height: Int) -> CGImage? {
         let data = Data(rgba)

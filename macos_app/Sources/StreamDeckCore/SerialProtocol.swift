@@ -32,7 +32,7 @@ public enum SerialCommand: Equatable, Sendable {
 
 public enum SerialIncomingEvent: Equatable, Sendable {
     case buttonPressed(buttonNumber: Int, label: String)
-    case firmwareIdentified(String)
+    case firmwareHelpBanner(String)
     case readyForBitmap
     case bitmapUploadSuccess
     case commandError(String)
@@ -42,6 +42,7 @@ public enum SerialIncomingEvent: Equatable, Sendable {
 public enum SerialProtocol {
     private static let buttonPrefix = "[StreamDeck] Button "
     private static let buttonSuffix = ") pressed"
+    public static let helpBannerLine = "--- Stream Deck Serial Commands ---"
 
     public static func parseLine(_ rawLine: String) -> SerialIncomingEvent? {
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -56,6 +57,11 @@ public enum SerialProtocol {
         if line.hasPrefix("[CMD] ERROR:") {
             let message = line.dropFirst("[CMD] ERROR:".count).trimmingCharacters(in: .whitespaces)
             return .commandError(message.isEmpty ? line : message)
+        }
+
+        // Exact firmware HELP response banner (reterminal_sticky_arduino.ino:365).
+        if line == helpBannerLine {
+            return .firmwareHelpBanner(line)
         }
 
         // Strict firmware button trigger format:
@@ -78,14 +84,6 @@ public enum SerialProtocol {
                     }
                 }
             }
-        }
-
-        // Firmware identification banners from HELP output or boot header
-        if line == "--- Stream Deck Serial Commands ---" ||
-            line.contains("Seeed Studio reTerminal Sticky - Stream Deck") ||
-            line == "[StreamDeck] System Ready. Touch any button to trigger action." ||
-            (line.hasPrefix("UPLOAD_BITMAP") && line.contains("48KB")) {
-            return .firmwareIdentified(line)
         }
 
         return .hardwareLog(line)

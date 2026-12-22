@@ -10,21 +10,25 @@ struct ButtonDraft: Equatable {
     var name: String
     var actionType: ActionType
     var launchAppTarget: String
+    var launchAppArguments: String
+    var launchAppWorkingDir: String
     var openUrlTarget: String
     var mediaAction: MediaAction
     var runCommandTarget: String
-    var arguments: String
-    var workingDir: String
+    var runCommandArguments: String
+    var runCommandWorkingDir: String
 
     init(from button: ButtonConfig) {
         self.name = button.name
         self.actionType = button.actionType
         self.launchAppTarget = button.actionType == .launchApp ? button.target : ""
+        self.launchAppArguments = button.actionType == .launchApp ? button.arguments : ""
+        self.launchAppWorkingDir = button.actionType == .launchApp ? button.workingDir : ""
         self.openUrlTarget = button.actionType == .openUrl ? button.target : ""
         self.mediaAction = button.actionType == .mediaControl ? (MediaAction(rawValue: button.target) ?? .playPause) : .playPause
         self.runCommandTarget = button.actionType == .runCommand ? button.target : ""
-        self.arguments = button.arguments
-        self.workingDir = button.workingDir
+        self.runCommandArguments = button.actionType == .runCommand ? button.arguments : ""
+        self.runCommandWorkingDir = button.actionType == .runCommand ? button.workingDir : ""
     }
 
     var activeTarget: String {
@@ -42,6 +46,40 @@ struct ButtonDraft: Equatable {
             case .openUrl: openUrlTarget = newValue
             case .mediaControl: mediaAction = MediaAction(rawValue: newValue) ?? .playPause
             case .runCommand: runCommandTarget = newValue
+            }
+        }
+    }
+
+    var activeArguments: String {
+        get {
+            switch actionType {
+            case .launchApp: return launchAppArguments
+            case .runCommand: return runCommandArguments
+            case .openUrl, .mediaControl: return ""
+            }
+        }
+        set {
+            switch actionType {
+            case .launchApp: launchAppArguments = newValue
+            case .runCommand: runCommandArguments = newValue
+            case .openUrl, .mediaControl: break
+            }
+        }
+    }
+
+    var activeWorkingDir: String {
+        get {
+            switch actionType {
+            case .launchApp: return launchAppWorkingDir
+            case .runCommand: return runCommandWorkingDir
+            case .openUrl, .mediaControl: return ""
+            }
+        }
+        set {
+            switch actionType {
+            case .launchApp: launchAppWorkingDir = newValue
+            case .runCommand: runCommandWorkingDir = newValue
+            case .openUrl, .mediaControl: break
             }
         }
     }
@@ -75,8 +113,8 @@ struct ButtonDraft: Equatable {
                 name: resolvedName,
                 actionType: .launchApp,
                 target: launchAppTarget.trimmingCharacters(in: .whitespacesAndNewlines),
-                arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
-                workingDir: workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                arguments: launchAppArguments.trimmingCharacters(in: .whitespacesAndNewlines),
+                workingDir: launchAppWorkingDir.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         case .runCommand:
             return ButtonConfig(
@@ -84,8 +122,8 @@ struct ButtonDraft: Equatable {
                 name: resolvedName,
                 actionType: .runCommand,
                 target: runCommandTarget.trimmingCharacters(in: .whitespacesAndNewlines),
-                arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
-                workingDir: workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                arguments: runCommandArguments.trimmingCharacters(in: .whitespacesAndNewlines),
+                workingDir: runCommandWorkingDir.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         }
     }
@@ -264,9 +302,9 @@ final class StreamDeckViewModel: ObservableObject {
                 draft.name = url.deletingPathExtension().lastPathComponent
             }
             if url.pathExtension == "app" {
-                draft.workingDir = ""
-            } else if draft.workingDir.isEmpty {
-                draft.workingDir = url.deletingLastPathComponent().path
+                draft.launchAppWorkingDir = ""
+            } else if draft.launchAppWorkingDir.isEmpty {
+                draft.launchAppWorkingDir = url.deletingLastPathComponent().path
             }
             currentDraft = draft
         }
@@ -278,13 +316,13 @@ final class StreamDeckViewModel: ObservableObject {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        let currentDir = currentDraft.workingDir
+        let currentDir = currentDraft.activeWorkingDir
         if !currentDir.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: (currentDir as NSString).expandingTildeInPath, isDirectory: true)
         }
         if panel.runModal() == .OK, let url = panel.url {
             var draft = currentDraft
-            draft.workingDir = url.path
+            draft.activeWorkingDir = url.path
             currentDraft = draft
         }
     }
@@ -301,6 +339,10 @@ final class StreamDeckViewModel: ObservableObject {
 
         do {
             let imported = try configStore.importConfig(from: url)
+            // Cancel any in-flight image dithering so it cannot overwrite the imported config later.
+            imageLoadGeneration &+= 1
+            isProcessingImage = false
+
             config = imported
             persistConfig()
             rebuildDraftsFromConfig()
@@ -555,7 +597,7 @@ final class StreamDeckViewModel: ObservableObject {
                     let idx = buttonNumber - 1
                     guard idx >= 0, idx < self.config.buttons.count else { return }
                     self.executeButtonConfig(self.config.buttons[idx], source: "Serial CDC", bypassDebounce: false)
-                case .firmwareIdentified(let banner):
+                case .firmwareHelpBanner(let banner):
                     self.log(.hardware, banner)
                 case .readyForBitmap:
                     self.log(.hardware, "[CMD] READY_FOR_BITMAP")

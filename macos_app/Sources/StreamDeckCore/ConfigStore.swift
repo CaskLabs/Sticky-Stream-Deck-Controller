@@ -79,10 +79,12 @@ public final class ConfigStore {
 
         if needsBackupBeforeNextSave && fileManager.fileExists(atPath: configFileURL.path) {
             let stamp = Int(Date().timeIntervalSince1970)
-            let backupURL = supportDirectoryURL.appendingPathComponent("streamdeck_config.corrupted-\(stamp).json")
-            if !fileManager.fileExists(atPath: backupURL.path) {
-                try? fileManager.copyItem(at: configFileURL, to: backupURL)
-            }
+            let uniqueSuffix = String(UUID().uuidString.prefix(8)).lowercased()
+            let backupURL = supportDirectoryURL.appendingPathComponent(
+                "streamdeck_config.corrupted-\(stamp)-\(uniqueSuffix).json"
+            )
+            // Propagate backup errors so the original corrupted file is never overwritten without a saved copy.
+            try fileManager.copyItem(at: configFileURL, to: backupURL)
             needsBackupBeforeNextSave = false
         }
 

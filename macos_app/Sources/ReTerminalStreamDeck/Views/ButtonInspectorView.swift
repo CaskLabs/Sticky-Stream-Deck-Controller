@@ -174,7 +174,7 @@ struct ButtonInspectorView: View {
                     InspectorField(label: "Arguments (Optional)") {
                         TextField(
                             "",
-                            text: draftBinding.arguments,
+                            text: draftBinding.activeArguments,
                             prompt: Text("Optional CLI flags or arguments").foregroundColor(SeeedTheme.textMuted)
                         )
                         .textFieldStyle(SeeedTextFieldStyle())
@@ -185,7 +185,7 @@ struct ButtonInspectorView: View {
                             HStack(spacing: 8) {
                                 TextField(
                                     "",
-                                    text: draftBinding.workingDir,
+                                    text: draftBinding.activeWorkingDir,
                                     prompt: Text("~/Projects").foregroundColor(SeeedTheme.textMuted)
                                 )
                                 .textFieldStyle(SeeedTextFieldStyle())

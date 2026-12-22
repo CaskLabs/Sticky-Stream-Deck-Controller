@@ -54,9 +54,10 @@ public enum SerialPortError: LocalizedError, Equatable {
 }
 
 /// Lifetime-owning serial connection object.
-/// Guarantees that the file descriptor is closed exactly once only after both
-/// the DispatchSource cancellation handler and all active write leases finish.
-private final class ActiveSerialConnection {
+/// All internal state is guarded by a single non-recursive NSLock; methods never re-acquire
+/// `lock` recursively. The file descriptor is closed exactly once after both the DispatchSource
+/// cancel handler and all active write leases complete.
+private final class ActiveSerialConnection: @unchecked Sendable {
     let id = UUID()
     let path: String
     let closeGroup = DispatchGroup()
@@ -69,47 +70,54 @@ private final class ActiveSerialConnection {
     private var activeWriteLeases = 0
     private var hasClosedDescriptor = false
 
-    // Synchronized protocol & verification state
-    var isVerified: Bool
-    var isUploading = false
-    var syncCooldownUntil: Date?
-    var readySemaphore: DispatchSemaphore?
-    var doneSemaphore: DispatchSemaphore?
-    var verifySemaphore: DispatchSemaphore?
-    var uploadDeviceError: String?
+    // Protocol & verification state (all accessed strictly under `lock`)
+    private var verified: Bool
+    private var uploading = false
+    private var readySemaphore: DispatchSemaphore?
+    private var doneSemaphore: DispatchSemaphore?
+    private var verifySemaphore: DispatchSemaphore?
+    private var uploadDeviceError: String?
 
-    init(path: String, fd: Int32, isVerified: Bool) {
+    init(path: String, fd: Int32, isVerified: Bool, verifySemaphore: DispatchSemaphore?) {
         self.path = path
         self.fd = fd
-        self.isVerified = isVerified
+        self.verified = isVerified
+        self.verifySemaphore = verifySemaphore
         closeGroup.enter()
     }
 
-    var invalidated: Bool {
+    var isClosedOrInvalidated: Bool {
         lock.lock()
         defer { lock.unlock() }
         return isInvalidated
     }
 
-    func attachAndStart(readSource: DispatchSourceRead) {
+    var isActiveAndVerified: Bool {
         lock.lock()
-        if isInvalidated {
-            readSourceCancelled = true
-            closeIfIdleLocked()
-            lock.unlock()
-            return
-        }
+        defer { lock.unlock() }
+        return !isInvalidated && verified
+    }
+
+    var isVerifiedSnapshot: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return verified
+    }
+
+    /// Attaches and resumes the read source BEFORE the connection is published to any other thread.
+    func attachAndResume(readSource: DispatchSourceRead) {
+        lock.lock()
         self.readSource = readSource
         lock.unlock()
 
-        // Capture `self` strongly so fd cleanup completes even if SerialPortManager is deallocated.
+        // Capture `self` strongly so descriptor cleanup finishes even after SerialPortManager.deinit.
         readSource.setCancelHandler {
             self.markReadSourceCancelled()
         }
         readSource.resume()
     }
 
-    /// Synchronously marks this connection invalid, wakes all waiters, and triggers readSource cancellation.
+    /// Synchronously invalidates this connection, wakes all waiters, and cancels the active read source.
     func invalidate() {
         lock.lock()
         if isInvalidated {
@@ -136,6 +144,132 @@ private final class ActiveSerialConnection {
         sourceToCancel?.cancel()
     }
 
+    func clearVerifySemaphore() {
+        lock.lock()
+        verifySemaphore = nil
+        lock.unlock()
+    }
+
+    func commandAdmissionError() -> SerialPortError? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isInvalidated || !verified {
+            return .notConnected
+        }
+        if uploading {
+            return .alreadyUploading
+        }
+        return nil
+    }
+
+    func reserveUpload() -> SerialPortError? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isInvalidated || !verified {
+            return .notConnected
+        }
+        if uploading {
+            return .alreadyUploading
+        }
+        uploading = true
+        return nil
+    }
+
+    func installUploadWaiters(ready: DispatchSemaphore, done: DispatchSemaphore) {
+        lock.lock()
+        readySemaphore = ready
+        doneSemaphore = done
+        uploadDeviceError = nil
+        let alreadyDead = isInvalidated
+        lock.unlock()
+
+        if alreadyDead {
+            ready.signal()
+            done.signal()
+        }
+    }
+
+    func finishUpload() {
+        lock.lock()
+        uploading = false
+        readySemaphore = nil
+        doneSemaphore = nil
+        uploadDeviceError = nil
+        lock.unlock()
+    }
+
+    func uploadAbortError() -> SerialPortError? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isInvalidated {
+            return .uploadCancelled
+        }
+        if let errMsg = uploadDeviceError {
+            return .deviceReportedError(errMsg)
+        }
+        return nil
+    }
+
+    struct IncomingTransition {
+        let shouldForwardEvent: Bool
+        let clearsPortCooldown: Bool
+    }
+
+    /// Processes an incoming serial event under a single non-recursive lock acquisition.
+    /// Suppresses all button presses until explicit HELP verification has completed.
+    func handleIncomingEvent(_ event: SerialIncomingEvent) -> IncomingTransition {
+        var signalVerify: DispatchSemaphore?
+        var signalReady: DispatchSemaphore?
+        var signalDone: DispatchSemaphore?
+        var shouldForward = false
+        var clearsCooldown = false
+
+        lock.lock()
+        switch event {
+        case .firmwareHelpBanner:
+            if !isInvalidated && !verified {
+                verified = true
+                signalVerify = verifySemaphore
+            }
+            shouldForward = !isInvalidated && verified
+
+        case .buttonPressed:
+            // Never mark an unverified port as verified on a button message.
+            shouldForward = !isInvalidated && verified
+
+        case .readyForBitmap:
+            if !isInvalidated && uploading {
+                signalReady = readySemaphore
+            }
+            shouldForward = !isInvalidated && verified
+
+        case .bitmapUploadSuccess:
+            clearsCooldown = true
+            if !isInvalidated && uploading {
+                signalDone = doneSemaphore
+            }
+            shouldForward = !isInvalidated && verified
+
+        case .commandError(let msg):
+            clearsCooldown = true
+            if !isInvalidated && uploading {
+                uploadDeviceError = msg
+                signalReady = readySemaphore
+                signalDone = doneSemaphore
+            }
+            shouldForward = !isInvalidated && verified
+
+        case .hardwareLog:
+            shouldForward = !isInvalidated && verified
+        }
+        lock.unlock()
+
+        signalVerify?.signal()
+        signalReady?.signal()
+        signalDone?.signal()
+        return IncomingTransition(shouldForwardEvent: shouldForward, clearsPortCooldown: clearsCooldown)
+    }
+
     func beginWriteLease() -> Int32? {
         lock.lock()
         defer { lock.unlock() }
@@ -149,12 +283,6 @@ private final class ActiveSerialConnection {
         activeWriteLeases = max(0, activeWriteLeases - 1)
         closeIfIdleLocked()
         lock.unlock()
-    }
-
-    func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body()
     }
 
     private func markReadSourceCancelled() {
@@ -178,16 +306,33 @@ private final class ActiveSerialConnection {
 }
 
 /// Native macOS POSIX + IOKit USB CDC Serial Manager (115200 baud, 8N1).
-public final class SerialPortManager {
-    public var onEventReceived: ((SerialIncomingEvent) -> Void)?
-    public var onConnectionChanged: ((String?) -> Void)?
-    public var onLog: ((LogCategory, String) -> Void)?
+public final class SerialPortManager: @unchecked Sendable {
+    private var _onEventReceived: ((SerialIncomingEvent) -> Void)?
+    private var _onConnectionChanged: ((String?) -> Void)?
+    private var _onLog: ((LogCategory, String) -> Void)?
+
+    public var onEventReceived: ((SerialIncomingEvent) -> Void)? {
+        get { withManagerLock { _onEventReceived } }
+        set { withManagerLock { _onEventReceived = newValue } }
+    }
+
+    public var onConnectionChanged: ((String?) -> Void)? {
+        get { withManagerLock { _onConnectionChanged } }
+        set { withManagerLock { _onConnectionChanged = newValue } }
+    }
+
+    public var onLog: ((LogCategory, String) -> Void)? {
+        get { withManagerLock { _onLog } }
+        set { withManagerLock { _onLog = newValue } }
+    }
 
     private let readQueue = DispatchQueue(label: "com.reterminal.streamdeck.serial.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "com.reterminal.streamdeck.serial.write", qos: .userInitiated)
     private let managerLock = NSLock()
 
     private var activeConnection: ActiveSerialConnection?
+    private var pendingClosingConnections: [ActiveSerialConnection] = []
+    private var portCooldownUntil: [String: Date] = [:]
     private var lineBuffer = SerialLineBuffer()
 
     public init() {}
@@ -203,15 +348,14 @@ public final class SerialPortManager {
 
     public var isConnected: Bool {
         withManagerLock {
-            guard let conn = activeConnection, !conn.invalidated else { return false }
-            return conn.withStateLock { conn.isVerified }
+            activeConnection?.isActiveAndVerified ?? false
         }
     }
 
     public var currentPortPath: String? {
         withManagerLock {
-            guard let conn = activeConnection, !conn.invalidated else { return nil }
-            return conn.withStateLock { conn.isVerified ? conn.path : nil }
+            guard let conn = activeConnection, conn.isActiveAndVerified else { return nil }
+            return conn.path
         }
     }
 
@@ -300,8 +444,13 @@ public final class SerialPortManager {
         writeQueue.async { [weak self] in
             guard let self else { return }
 
-            // Tear down any previous connection and wait for fd release before reopening exclusive port.
-            self.teardownActiveConnection(notifyDisconnect: false, waitForClose: true)
+            // Tear down any active connection and wait for ALL pending closures on this port
+            // so TIOCEXCL is guaranteed released before Darwin.open().
+            self.teardownActiveConnection(notifyDisconnect: false)
+            guard self.waitForPendingClosures(forPath: path, timeout: 2.5) else {
+                completion(.failure(SerialPortError.portBusy(path: path)))
+                return
+            }
 
             let fd = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
             guard fd >= 0 else {
@@ -353,32 +502,33 @@ public final class SerialPortManager {
             }
 
             // Assert DTR for ESP32-S3 TinyUSB/HWCDC host-present detection without toggling RTS.
-            // Ignore errors on virtual PTYs where TIOCSDTR is unsupported.
             _ = Darwin.ioctl(fd, TIOCSDTR)
             Darwin.tcflush(fd, TCIOFLUSH)
 
-            let connection = ActiveSerialConnection(path: path, fd: fd, isVerified: !verifyFirmware)
             let verifySem = verifyFirmware ? DispatchSemaphore(value: 0) : nil
-            if let verifySem {
-                connection.withStateLock {
-                    connection.verifySemaphore = verifySem
-                }
-            }
+            let connection = ActiveSerialConnection(
+                path: path,
+                fd: fd,
+                isVerified: !verifyFirmware,
+                verifySemaphore: verifySem
+            )
 
             self.readQueue.sync {
                 self.lineBuffer.reset()
             }
 
+            // Configure and resume readSource BEFORE publishing `activeConnection` so disconnect()
+            // can never invalidate an unattached or suspended source.
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: self.readQueue)
             source.setEventHandler { [weak self, weak connection] in
                 guard let self, let connection else { return }
                 self.handleReadable(connection: connection, fd: fd)
             }
+            connection.attachAndResume(readSource: source)
 
             self.withManagerLock {
                 self.activeConnection = connection
             }
-            connection.attachAndStart(readSource: source)
 
             if verifyFirmware, let verifySem {
                 let verified = self.probeFirmwareIdentity(
@@ -386,15 +536,24 @@ public final class SerialPortManager {
                     semaphore: verifySem,
                     timeout: verificationTimeout
                 )
-                connection.withStateLock {
-                    connection.verifySemaphore = nil
-                }
+                connection.clearVerifySemaphore()
 
-                guard verified, !connection.invalidated else {
-                    self.teardownIfCurrent(connection, notifyDisconnect: false, waitForClose: true)
+                guard verified else {
+                    self.teardownIfCurrent(connection, notifyDisconnect: false)
+                    _ = self.waitForPendingClosures(forPath: path, timeout: 2.0)
                     completion(.failure(SerialPortError.firmwareVerificationFailed(path: path)))
                     return
                 }
+            }
+
+            // Re-check connection identity before publishing success (disconnect could have raced during verify).
+            let stillActive: Bool = self.withManagerLock {
+                self.activeConnection?.id == connection.id && connection.isActiveAndVerified
+            }
+            guard stillActive else {
+                self.teardownIfCurrent(connection, notifyDisconnect: false)
+                completion(.failure(SerialPortError.notConnected))
+                return
             }
 
             self.onConnectionChanged?(path)
@@ -403,19 +562,12 @@ public final class SerialPortManager {
     }
 
     public func disconnect() {
-        let removed = detachActiveConnection()
-        if let conn = removed.connection {
-            conn.invalidate()
-            if removed.wasVerified {
-                onConnectionChanged?(nil)
-            }
-        }
+        teardownActiveConnection(notifyDisconnect: true)
     }
 
     // MARK: - Commands & Bitmap Streaming (Serialized on writeQueue)
 
     public func sendCommand(_ command: SerialCommand, completion: ((Result<Void, Error>) -> Void)? = nil) {
-        // Fast-reject commands submitted while a bitmap upload is actively occupying writeQueue.
         if let preflightError = preflightCommandError() {
             completion?(.failure(preflightError))
             return
@@ -429,22 +581,12 @@ public final class SerialPortManager {
                 return
             }
 
-            let stateError: SerialPortError? = connection.withStateLock {
-                if !connection.isVerified {
-                    return .notConnected
-                }
-                if connection.isUploading {
-                    return .alreadyUploading
-                }
-                if let cooldownUntil = connection.syncCooldownUntil, cooldownUntil > Date() {
-                    let remaining = max(1, Int(ceil(cooldownUntil.timeIntervalSinceNow)))
-                    return .deviceSyncCooldown(remainingSeconds: remaining)
-                }
-                return nil
-            }
-
-            if let stateError {
+            if let stateError = connection.commandAdmissionError() {
                 completion?(.failure(stateError))
+                return
+            }
+            if let cooldownErr = self.cooldownError(forPath: connection.path) {
+                completion?(.failure(cooldownErr))
                 return
             }
 
@@ -473,21 +615,17 @@ public final class SerialPortManager {
             return
         }
 
-        // Reserve upload admission atomically before enqueueing on writeQueue.
         let reservation: Result<ActiveSerialConnection, SerialPortError> = withManagerLock {
-            guard let conn = activeConnection, !conn.invalidated else {
+            guard let conn = activeConnection, !conn.isClosedOrInvalidated else {
                 return .failure(.notConnected)
             }
-            return conn.withStateLock {
-                guard conn.isVerified else { return .failure(.notConnected) }
-                guard !conn.isUploading else { return .failure(.alreadyUploading) }
-                if let cooldownUntil = conn.syncCooldownUntil, cooldownUntil > Date() {
-                    let remaining = max(1, Int(ceil(cooldownUntil.timeIntervalSinceNow)))
-                    return .failure(.deviceSyncCooldown(remainingSeconds: remaining))
-                }
-                conn.isUploading = true
-                return .success(conn)
+            if let cooldown = activeCooldownErrorLocked(forPath: conn.path) {
+                return .failure(cooldown)
             }
+            if let err = conn.reserveUpload() {
+                return .failure(err)
+            }
+            return .success(conn)
         }
 
         let connection: ActiveSerialConnection
@@ -501,95 +639,107 @@ public final class SerialPortManager {
 
         writeQueue.async { [weak self] in
             guard let self else {
-                connection.withStateLock { connection.isUploading = false }
+                connection.finishUpload()
                 return
             }
 
-            let readySem = DispatchSemaphore(value: 0)
-            let doneSem = DispatchSemaphore(value: 0)
+            let outcome: Result<Void, Error> = self.performUploadTransaction(
+                on: connection,
+                epdBytes: epdBytes,
+                chunkSize: chunkSize,
+                chunkDelayMicroseconds: chunkDelayMicroseconds,
+                readyTimeout: readyTimeout,
+                ackTimeout: ackTimeout,
+                onProgress: onProgress
+            )
+            // Cleanup inside `performUploadTransaction` completes BEFORE invoking completion.
+            completion(outcome)
+        }
+    }
 
-            connection.withStateLock {
-                connection.readySemaphore = readySem
-                connection.doneSemaphore = doneSem
-                connection.uploadDeviceError = nil
+    private func performUploadTransaction(
+        on connection: ActiveSerialConnection,
+        epdBytes: Data,
+        chunkSize: Int,
+        chunkDelayMicroseconds: useconds_t,
+        readyTimeout: TimeInterval,
+        ackTimeout: TimeInterval,
+        onProgress: @escaping (Double) -> Void
+    ) -> Result<Void, Error> {
+        let readySem = DispatchSemaphore(value: 0)
+        let doneSem = DispatchSemaphore(value: 0)
+        connection.installUploadWaiters(ready: readySem, done: doneSem)
+
+        var headerSent = false
+        var firmwareConfirmedCompletion = false
+
+        defer {
+            if headerSent && !firmwareConfirmedCompletion {
+                // Preserve per-port 8.5s recovery cooldown across retries & reconnects because
+                // firmware consumes bytes for up to 8s once UPLOAD_BITMAP is parsed.
+                setPortCooldown(forPath: connection.path, duration: 8.5)
             }
+            connection.finishUpload()
+        }
 
-            var firmwareEnteredReceiveLoop = false
-            var firmwareReportedExplicitOutcome = false
+        do {
+            onLog?(.serial, "Initiating UPLOAD_BITMAP (48,000 bytes)...")
+            let headerCmd = SerialCommand.uploadBitmap(byteCount: epdBytes.count)
+            try writeAll(on: connection, data: headerCmd.wireData, timeoutMs: 2_000)
+            headerSent = true
 
-            defer {
-                connection.withStateLock {
-                    if firmwareEnteredReceiveLoop && !firmwareReportedExplicitOutcome && !connection.invalidated {
-                        // Firmware read loop times out after 8 seconds of inactivity; protect serial stream.
-                        connection.syncCooldownUntil = Date().addingTimeInterval(8.5)
-                    }
-                    connection.isUploading = false
-                    connection.readySemaphore = nil
-                    connection.doneSemaphore = nil
-                    connection.uploadDeviceError = nil
+            // Wait for ESP32 firmware handshake: "[CMD] READY_FOR_BITMAP"
+            let readyResult = readySem.wait(timeout: .now() + readyTimeout)
+            if let failure = connection.uploadAbortError() {
+                if case .deviceReportedError = failure {
+                    firmwareConfirmedCompletion = true
                 }
+                throw failure
+            }
+            if readyResult == .timedOut {
+                throw SerialPortError.deviceNotReady
             }
 
-            do {
-                self.onLog?(.serial, "Initiating UPLOAD_BITMAP (48,000 bytes)...")
-                let headerCmd = SerialCommand.uploadBitmap(byteCount: epdBytes.count)
-                try self.writeAll(on: connection, data: headerCmd.wireData, timeoutMs: 2_000)
-
-                // Wait for ESP32 firmware handshake: "[CMD] READY_FOR_BITMAP"
-                let readyDeadline = DispatchTime.now() + readyTimeout
-                let readyResult = readySem.wait(timeout: readyDeadline)
-                if let failure = self.checkUploadAbortState(on: connection) {
-                    if case SerialPortError.deviceReportedError = failure {
-                        firmwareReportedExplicitOutcome = true
+            // Stream 48,000 bytes in 256-byte paced chunks matching ESP32-S3 HWCDC RX queue.
+            let safeChunkSize = max(64, chunkSize)
+            var offset = 0
+            while offset < epdBytes.count {
+                if let failure = connection.uploadAbortError() {
+                    if case .deviceReportedError = failure {
+                        firmwareConfirmedCompletion = true
                     }
                     throw failure
                 }
-                if readyResult == .timedOut {
-                    throw SerialPortError.deviceNotReady
+
+                let end = min(offset + safeChunkSize, epdBytes.count)
+                let chunk = epdBytes.subdata(in: offset..<end)
+                try writeAll(on: connection, data: chunk, timeoutMs: 4_000)
+
+                offset = end
+                onProgress(Double(offset) / Double(epdBytes.count))
+                if chunkDelayMicroseconds > 0 && offset < epdBytes.count {
+                    usleep(chunkDelayMicroseconds)
                 }
-
-                firmwareEnteredReceiveLoop = true
-
-                // Stream 48,000 bytes in 256-byte paced chunks matching ESP32-S3 HWCDC RX queue.
-                let safeChunkSize = max(64, chunkSize)
-                var offset = 0
-                while offset < epdBytes.count {
-                    if let failure = self.checkUploadAbortState(on: connection) {
-                        if case SerialPortError.deviceReportedError = failure {
-                            firmwareReportedExplicitOutcome = true
-                        }
-                        throw failure
-                    }
-
-                    let end = min(offset + safeChunkSize, epdBytes.count)
-                    let chunk = epdBytes.subdata(in: offset..<end)
-                    try self.writeAll(on: connection, data: chunk, timeoutMs: 4_000)
-
-                    offset = end
-                    onProgress(Double(offset) / Double(epdBytes.count))
-                    if chunkDelayMicroseconds > 0 && offset < epdBytes.count {
-                        usleep(chunkDelayMicroseconds)
-                    }
-                }
-
-                // Wait for firmware confirmation: "[CMD] BITMAP_UPLOAD_SUCCESS"
-                let ackResult = doneSem.wait(timeout: .now() + ackTimeout)
-                if let failure = self.checkUploadAbortState(on: connection) {
-                    if case SerialPortError.deviceReportedError = failure {
-                        firmwareReportedExplicitOutcome = true
-                    }
-                    throw failure
-                }
-                if ackResult == .timedOut {
-                    throw SerialPortError.uploadAckTimeout
-                }
-
-                firmwareReportedExplicitOutcome = true
-                self.onLog?(.serial, "Streamed 48,000 bytes successfully. Screen refreshing...")
-                completion(.success(()))
-            } catch {
-                completion(.failure(error))
             }
+
+            // Wait for firmware confirmation: "[CMD] BITMAP_UPLOAD_SUCCESS"
+            let ackResult = doneSem.wait(timeout: .now() + ackTimeout)
+            if let failure = connection.uploadAbortError() {
+                if case .deviceReportedError = failure {
+                    firmwareConfirmedCompletion = true
+                }
+                throw failure
+            }
+            if ackResult == .timedOut {
+                throw SerialPortError.uploadAckTimeout
+            }
+
+            firmwareConfirmedCompletion = true
+            clearPortCooldown(forPath: connection.path)
+            onLog?(.serial, "Streamed 48,000 bytes successfully. Screen refreshing...")
+            return .success(())
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -611,10 +761,10 @@ public final class SerialPortManager {
         }
 
         if semaphore.wait(timeout: .now() + firstWait) == .success {
-            return connection.withStateLock { connection.isVerified && !connection.invalidated }
+            return connection.isActiveAndVerified
         }
 
-        if connection.invalidated {
+        if connection.isClosedOrInvalidated {
             return false
         }
 
@@ -626,32 +776,35 @@ public final class SerialPortManager {
         }
 
         _ = semaphore.wait(timeout: .now() + secondWait)
-        return connection.withStateLock { connection.isVerified && !connection.invalidated }
+        return connection.isActiveAndVerified
     }
 
     // MARK: - Private Read / Write Helpers
 
     private func handleReadable(connection: ActiveSerialConnection, fd: Int32) {
-        guard !connection.invalidated else { return }
+        guard !connection.isClosedOrInvalidated else { return }
 
         var chunk = [UInt8](repeating: 0, count: 1024)
 
-        while !connection.invalidated {
+        while !connection.isClosedOrInvalidated {
             let bytesRead = Darwin.read(fd, &chunk, chunk.count)
             if bytesRead > 0 {
                 let data = Data(chunk[0..<bytesRead])
                 let lines = lineBuffer.append(data)
                 for line in lines {
                     guard let event = SerialProtocol.parseLine(line) else { continue }
-                    let shouldEmit = processIncomingEvent(event, on: connection)
-                    if shouldEmit {
+                    let transition = connection.handleIncomingEvent(event)
+                    if transition.clearsPortCooldown {
+                        clearPortCooldown(forPath: connection.path)
+                    }
+                    if transition.shouldForwardEvent {
                         onEventReceived?(event)
                     }
                 }
             } else if bytesRead == 0 {
                 // With VMIN = 1 and O_NONBLOCK, 0 indicates genuine EOF / hangup.
                 onLog?(.serial, "Serial device disconnected.")
-                teardownIfCurrent(connection, notifyDisconnect: true, waitForClose: false)
+                teardownIfCurrent(connection, notifyDisconnect: true)
                 return
             } else {
                 let err = errno
@@ -662,149 +815,122 @@ public final class SerialPortManager {
                     continue
                 }
                 onLog?(.error, "Serial read error: \(String(cString: strerror(err)))")
-                teardownIfCurrent(connection, notifyDisconnect: true, waitForClose: false)
+                teardownIfCurrent(connection, notifyDisconnect: true)
                 return
             }
         }
     }
 
-    /// Updates firmware verification / upload handshake state and returns whether the event
-    /// should be forwarded to app consumers (button actions are suppressed until verified).
-    private func processIncomingEvent(_ event: SerialIncomingEvent, on connection: ActiveSerialConnection) -> Bool {
-        var signalVerify: DispatchSemaphore?
-        var signalReady: DispatchSemaphore?
-        var signalDone: DispatchSemaphore?
-        var shouldForward = false
-
-        connection.withStateLock {
-            switch event {
-            case .firmwareIdentified:
-                if !connection.isVerified {
-                    connection.isVerified = true
-                    signalVerify = connection.verifySemaphore
-                }
-                shouldForward = true
-
-            case .buttonPressed:
-                if !connection.isVerified {
-                    connection.isVerified = true
-                    signalVerify = connection.verifySemaphore
-                }
-                shouldForward = connection.isVerified
-
-            case .readyForBitmap:
-                if connection.isUploading {
-                    signalReady = connection.readySemaphore
-                }
-                shouldForward = connection.isVerified
-
-            case .bitmapUploadSuccess:
-                connection.syncCooldownUntil = nil
-                if connection.isUploading {
-                    signalDone = connection.doneSemaphore
-                }
-                shouldForward = connection.isVerified
-
-            case .commandError(let msg):
-                connection.syncCooldownUntil = nil
-                if connection.isUploading {
-                    connection.uploadDeviceError = msg
-                    signalReady = connection.readySemaphore
-                    signalDone = connection.doneSemaphore
-                }
-                shouldForward = connection.isVerified
-
-            case .hardwareLog:
-                shouldForward = connection.isVerified
-            }
-        }
-
-        signalVerify?.signal()
-        signalReady?.signal()
-        signalDone?.signal()
-        return shouldForward
-    }
-
-    private func checkUploadAbortState(on connection: ActiveSerialConnection) -> Error? {
-        if connection.invalidated {
-            return SerialPortError.uploadCancelled
-        }
-        return connection.withStateLock {
-            if let errMsg = connection.uploadDeviceError {
-                return SerialPortError.deviceReportedError(errMsg)
-            }
-            return nil
-        }
-    }
-
     private func preflightCommandError() -> SerialPortError? {
         withManagerLock {
-            guard let conn = activeConnection, !conn.invalidated else {
+            guard let conn = activeConnection, !conn.isClosedOrInvalidated else {
                 return .notConnected
             }
-            return conn.withStateLock {
-                if !conn.isVerified { return .notConnected }
-                if conn.isUploading { return .alreadyUploading }
-                if let cooldownUntil = conn.syncCooldownUntil, cooldownUntil > Date() {
-                    let remaining = max(1, Int(ceil(cooldownUntil.timeIntervalSinceNow)))
-                    return .deviceSyncCooldown(remainingSeconds: remaining)
-                }
-                return nil
+            if let err = conn.commandAdmissionError() {
+                return err
             }
+            return activeCooldownErrorLocked(forPath: conn.path)
         }
     }
 
     private func currentActiveConnection() -> ActiveSerialConnection? {
         withManagerLock {
-            guard let conn = activeConnection, !conn.invalidated else { return nil }
+            guard let conn = activeConnection, !conn.isClosedOrInvalidated else { return nil }
             return conn
         }
     }
 
-    private func detachActiveConnection() -> (connection: ActiveSerialConnection?, wasVerified: Bool) {
-        withManagerLock {
+    private func teardownActiveConnection(notifyDisconnect: Bool) {
+        let detached: (connection: ActiveSerialConnection?, wasVerified: Bool) = withManagerLock {
             guard let conn = activeConnection else {
                 return (nil, false)
             }
             activeConnection = nil
-            let verified = conn.withStateLock { conn.isVerified }
-            return (conn, verified)
+            pendingClosingConnections.append(conn)
+            return (conn, conn.isVerifiedSnapshot)
         }
-    }
 
-    private func teardownActiveConnection(notifyDisconnect: Bool, waitForClose: Bool) {
-        let detached = detachActiveConnection()
         guard let conn = detached.connection else { return }
+        scheduleCleanupTracking(for: conn)
         conn.invalidate()
-        if waitForClose {
-            _ = conn.closeGroup.wait(timeout: .now() + .seconds(2))
-        }
+
         if notifyDisconnect && detached.wasVerified {
             onConnectionChanged?(nil)
         }
     }
 
-    private func teardownIfCurrent(
-        _ connection: ActiveSerialConnection,
-        notifyDisconnect: Bool,
-        waitForClose: Bool
-    ) {
+    private func teardownIfCurrent(_ connection: ActiveSerialConnection, notifyDisconnect: Bool) {
         let wasCurrentAndVerified: (isCurrent: Bool, wasVerified: Bool) = withManagerLock {
             guard activeConnection?.id == connection.id else {
                 return (false, false)
             }
             activeConnection = nil
-            let verified = connection.withStateLock { connection.isVerified }
-            return (true, verified)
+            pendingClosingConnections.append(connection)
+            return (true, connection.isVerifiedSnapshot)
         }
 
-        connection.invalidate()
-        if waitForClose {
-            _ = connection.closeGroup.wait(timeout: .now() + .seconds(2))
+        if wasCurrentAndVerified.isCurrent {
+            scheduleCleanupTracking(for: connection)
         }
+        connection.invalidate()
+
         if notifyDisconnect && wasCurrentAndVerified.isCurrent && wasCurrentAndVerified.wasVerified {
             onConnectionChanged?(nil)
         }
+    }
+
+    private func scheduleCleanupTracking(for connection: ActiveSerialConnection) {
+        connection.closeGroup.notify(queue: DispatchQueue.global(qos: .utility)) { [weak self] in
+            guard let self else { return }
+            self.withManagerLock {
+                self.pendingClosingConnections.removeAll { $0.id == connection.id }
+            }
+        }
+    }
+
+    private func waitForPendingClosures(forPath path: String, timeout: TimeInterval) -> Bool {
+        let matching: [ActiveSerialConnection] = withManagerLock {
+            pendingClosingConnections.filter { $0.path == path }
+        }
+        guard !matching.isEmpty else { return true }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        for conn in matching {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return false }
+            if conn.closeGroup.wait(timeout: .now() + remaining) == .timedOut {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func setPortCooldown(forPath path: String, duration: TimeInterval) {
+        withManagerLock {
+            portCooldownUntil[path] = Date().addingTimeInterval(duration)
+        }
+    }
+
+    private func clearPortCooldown(forPath path: String) {
+        withManagerLock {
+            portCooldownUntil.removeValue(forKey: path)
+        }
+    }
+
+    private func cooldownError(forPath path: String) -> SerialPortError? {
+        withManagerLock {
+            activeCooldownErrorLocked(forPath: path)
+        }
+    }
+
+    private func activeCooldownErrorLocked(forPath path: String) -> SerialPortError? {
+        guard let until = portCooldownUntil[path] else { return nil }
+        let remaining = until.timeIntervalSinceNow
+        if remaining > 0 {
+            return .deviceSyncCooldown(remainingSeconds: max(1, Int(ceil(remaining))))
+        }
+        portCooldownUntil.removeValue(forKey: path)
+        return nil
     }
 
     private func writeAll(on connection: ActiveSerialConnection, data: Data, timeoutMs: Int) throws {
@@ -821,7 +947,7 @@ public final class SerialPortManager {
             guard let basePtr = rawBuffer.baseAddress else { return }
 
             while totalWritten < totalCount {
-                if connection.invalidated {
+                if connection.isClosedOrInvalidated {
                     throw SerialPortError.uploadCancelled
                 }
 

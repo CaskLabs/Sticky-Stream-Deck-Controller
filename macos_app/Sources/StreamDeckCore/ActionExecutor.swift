@@ -27,12 +27,12 @@ public enum ActionExecutionError: LocalizedError, Equatable {
     }
 }
 
-/// Thread-safe bounded byte accumulator used to drain process stderr without pipe deadlocks.
-private final class BoundedDataAccumulator {
-    private let lock = NSLock()
+/// Bounded byte accumulator used exclusively on a single serial stderr reader queue.
+private final class BoundedDataAccumulator: @unchecked Sendable {
     private let maxBytes: Int
     private var storage = Data()
     private var truncated = false
+    var sourceClosed = false
 
     init(maxBytes: Int = 16_384) {
         self.maxBytes = maxBytes
@@ -40,8 +40,6 @@ private final class BoundedDataAccumulator {
 
     func append(_ chunk: Data) {
         guard !chunk.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
 
         let remaining = maxBytes - storage.count
         if remaining > 0 {
@@ -57,13 +55,8 @@ private final class BoundedDataAccumulator {
     }
 
     func snapshotText() -> String {
-        lock.lock()
-        let data = storage
-        let wasTruncated = truncated
-        lock.unlock()
-
-        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if wasTruncated {
+        let text = String(decoding: storage, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if truncated {
             return text.isEmpty ? "[stderr truncated]" : "\(text) [stderr truncated]"
         }
         return text
@@ -71,8 +64,9 @@ private final class BoundedDataAccumulator {
 }
 
 /// Executes configured Stream Deck button actions natively on macOS.
-public final class ActionExecutor {
+public final class ActionExecutor: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "com.reterminal.streamdeck.actions", qos: .userInitiated)
+    private let stderrQueue = DispatchQueue(label: "com.reterminal.streamdeck.actions.stderr", qos: .utility)
 
     public init() {}
 
@@ -88,7 +82,7 @@ public final class ActionExecutor {
     }
 
     /// Normalizes a user-entered URL string while preserving both `scheme://...` and
-    /// opaque custom schemes such as `mailto:user@example.com` or `tel:+49123456`.
+    /// opaque custom schemes such as `mailto:123@example.com` or `tel:+49123456`.
     public static func normalizeURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -97,19 +91,46 @@ public final class ActionExecutor {
             return URL(string: trimmed)
         }
 
+        if looksLikeHostAndPort(trimmed) {
+            return URL(string: "https://\(trimmed)")
+        }
+
         if let components = URLComponents(string: trimmed),
            let scheme = components.scheme,
-           isValidURLScheme(scheme) {
-            let afterSchemeIndex = trimmed.index(trimmed.startIndex, offsetBy: scheme.count + 1)
-            let remainder = trimmed[afterSchemeIndex...]
-            // Distinguish `localhost:3000/path` (host:port) from opaque schemes like `mailto:a@b`.
-            let looksLikeHostPort = remainder.first?.isNumber == true && !["tel", "sms"].contains(scheme.lowercased())
-            if !looksLikeHostPort, let directURL = URL(string: trimmed) {
-                return directURL
-            }
+           isValidURLScheme(scheme),
+           let directURL = URL(string: trimmed) {
+            return directURL
         }
 
         return URL(string: "https://\(trimmed)")
+    }
+
+    /// Matches bare host:port targets such as `localhost:3000/api` or `example.com:8080`,
+    /// without misclassifying opaque schemes like `mailto:123@example.com` or `tel:12345`.
+    private static func looksLikeHostAndPort(_ input: String) -> Bool {
+        guard let colonIndex = input.firstIndex(of: ":") else { return false }
+        let hostPart = input[..<colonIndex]
+        let afterColon = input[input.index(after: colonIndex)...]
+
+        guard !hostPart.isEmpty, !afterColon.isEmpty else { return false }
+
+        let lowerHost = hostPart.lowercased()
+        let isHostLike = (lowerHost == "localhost") || hostPart.contains(".")
+        guard isHostLike else { return false }
+
+        let portDigits = afterColon.prefix { $0.isASCII && $0.isNumber }
+        guard (1...5).contains(portDigits.count),
+              let port = Int(portDigits),
+              (1...65_535).contains(port) else {
+            return false
+        }
+
+        let afterPortIndex = afterColon.index(afterColon.startIndex, offsetBy: portDigits.count)
+        if afterPortIndex == afterColon.endIndex {
+            return true
+        }
+        let nextChar = afterColon[afterPortIndex]
+        return nextChar == "/" || nextChar == "?" || nextChar == "#"
     }
 
     private static func isValidURLScheme(_ scheme: String) -> Bool {
@@ -119,7 +140,7 @@ public final class ActionExecutor {
         }
     }
 
-    public func execute(_ button: ButtonConfig, completion: @escaping (Result<String, Error>) -> Void) {
+    public func execute(_ button: ButtonConfig, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         switch button.actionType {
         case .mediaControl:
             executeMediaControl(button: button, completion: completion)
@@ -134,7 +155,7 @@ public final class ActionExecutor {
 
     // MARK: - Launch Application
 
-    private func executeLaunchApp(button: ButtonConfig, completion: @escaping (Result<String, Error>) -> Void) {
+    private func executeLaunchApp(button: ButtonConfig, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         let rawTarget = button.target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawTarget.isEmpty else {
             completion(.failure(ActionExecutionError.emptyTarget(button.name)))
@@ -243,7 +264,7 @@ public final class ActionExecutor {
 
     // MARK: - Open URL
 
-    private func executeOpenURL(button: ButtonConfig, completion: @escaping (Result<String, Error>) -> Void) {
+    private func executeOpenURL(button: ButtonConfig, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         let raw = button.target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
             completion(.failure(ActionExecutionError.emptyTarget(button.name)))
@@ -266,7 +287,7 @@ public final class ActionExecutor {
 
     // MARK: - Media Control
 
-    private func executeMediaControl(button: ButtonConfig, completion: @escaping (Result<String, Error>) -> Void) {
+    private func executeMediaControl(button: ButtonConfig, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         let rawAction = button.target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let mediaAction = MediaAction(rawValue: rawAction) else {
             completion(.failure(ActionExecutionError.unsupportedMediaAction(rawAction)))
@@ -318,7 +339,7 @@ public final class ActionExecutor {
         }
     }
 
-    private func postMediaKey(_ keyCode: Int32, label: String, completion: @escaping (Result<String, Error>) -> Void) {
+    private func postMediaKey(_ keyCode: Int32, label: String, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         DispatchQueue.main.async {
             let trusted = AXIsProcessTrusted()
 
@@ -357,7 +378,7 @@ public final class ActionExecutor {
         }
     }
 
-    private func runAppleScript(_ script: String, label: String, completion: @escaping (Result<String, Error>) -> Void) {
+    private func runAppleScript(_ script: String, label: String, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         workQueue.async {
             self.runProcessWithBoundedStderr(
                 executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
@@ -372,7 +393,7 @@ public final class ActionExecutor {
 
     // MARK: - Run Shell Command
 
-    private func executeShellCommand(button: ButtonConfig, completion: @escaping (Result<String, Error>) -> Void) {
+    private func executeShellCommand(button: ButtonConfig, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         let rawTarget = button.target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawTarget.isEmpty else {
             completion(.failure(ActionExecutionError.emptyTarget(button.name)))
@@ -403,7 +424,7 @@ public final class ActionExecutor {
         }
     }
 
-    // MARK: - Process Runner (Deadlock-Free Bounded Stderr Drain)
+    // MARK: - Process Runner (Serialized Deadlock-Free Bounded Stderr Drain)
 
     private func runProcessWithBoundedStderr(
         executableURL: URL,
@@ -411,7 +432,7 @@ public final class ActionExecutor {
         workingDirectoryURL: URL?,
         successMessage: String,
         failurePrefix: String,
-        completion: @escaping (Result<String, Error>) -> Void
+        completion: @escaping @Sendable (Result<String, Error>) -> Void
     ) {
         let process = Process()
         process.executableURL = executableURL
@@ -423,65 +444,82 @@ public final class ActionExecutor {
         let errPipe = Pipe()
         let readHandle = errPipe.fileHandleForReading
         let writeHandle = errPipe.fileHandleForWriting
+        let readFD = readHandle.fileDescriptor
         let accumulator = BoundedDataAccumulator(maxBytes: 16_384)
+
+        let existingFlags = Darwin.fcntl(readFD, F_GETFL)
+        if existingFlags != -1 {
+            _ = Darwin.fcntl(readFD, F_SETFL, existingFlags | O_NONBLOCK)
+        }
 
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
 
-        // Drain stderr continuously while the child runs so verbose output never fills the pipe buffer.
-        readHandle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                accumulator.append(chunk)
+        // Serialize reading, final draining, snapshotting, and fd closure strictly on `stderrQueue`.
+        let errSource = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: stderrQueue)
+
+        func drainAvailableOnStderrQueue() {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = Darwin.read(readFD, &buf, buf.count)
+                if count > 0 {
+                    accumulator.append(Data(buf[0..<count]))
+                } else if count == 0 {
+                    if !accumulator.sourceClosed {
+                        accumulator.sourceClosed = true
+                        errSource.cancel()
+                    }
+                    return
+                } else {
+                    if errno == EINTR { continue }
+                    return // EAGAIN / EWOULDBLOCK or closed
+                }
             }
+        }
+
+        errSource.setEventHandler {
+            drainAvailableOnStderrQueue()
+        }
+        errSource.setCancelHandler {
+            try? readHandle.close()
         }
 
         // Install terminationHandler BEFORE calling process.run().
-        process.terminationHandler = { finished in
-            readHandle.readabilityHandler = nil
-            Self.drainNonBlocking(fileDescriptor: readHandle.fileDescriptor, into: accumulator)
-            try? readHandle.close()
+        process.terminationHandler = { [stderrQueue] finished in
+            let exitStatus = finished.terminationStatus
+            stderrQueue.async {
+                if !accumulator.sourceClosed {
+                    drainAvailableOnStderrQueue()
+                    accumulator.sourceClosed = true
+                    errSource.cancel()
+                }
 
-            if finished.terminationStatus == 0 {
-                completion(.success(successMessage))
-            } else {
                 let errText = accumulator.snapshotText()
-                let detail = errText.isEmpty ? "exit code \(finished.terminationStatus)" : errText
-                completion(.failure(ActionExecutionError.launchFailed("\(failurePrefix) (\(detail))")))
+                if exitStatus == 0 {
+                    completion(.success(successMessage))
+                } else {
+                    let detail = errText.isEmpty ? "exit code \(exitStatus)" : errText
+                    completion(.failure(ActionExecutionError.launchFailed("\(failurePrefix) (\(detail))")))
+                }
             }
         }
+
+        errSource.resume()
 
         do {
             try process.run()
-            // Close the parent's copy of the write end so EOF arrives when the child closes stderr.
+            // Close the parent's write end so EOF arrives when the child closes stderr.
             try? writeHandle.close()
         } catch {
-            readHandle.readabilityHandler = nil
             try? writeHandle.close()
-            try? readHandle.close()
-            completion(.failure(error))
-        }
-    }
-
-    /// Reads any already-buffered bytes from a pipe fd without blocking on inherited grandchild fds.
-    private static func drainNonBlocking(fileDescriptor: Int32, into accumulator: BoundedDataAccumulator) {
-        guard fileDescriptor >= 0 else { return }
-        let flags = Darwin.fcntl(fileDescriptor, F_GETFL)
-        if flags != -1 {
-            _ = Darwin.fcntl(fileDescriptor, F_SETFL, flags | O_NONBLOCK)
-        }
-
-        var buf = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let count = Darwin.read(fileDescriptor, &buf, buf.count)
-            if count > 0 {
-                accumulator.append(Data(buf[0..<count]))
-            } else {
-                break
+            stderrQueue.async {
+                if !accumulator.sourceClosed {
+                    accumulator.sourceClosed = true
+                    errSource.cancel()
+                }
             }
+            completion(.failure(error))
         }
     }
 

@@ -54,30 +54,38 @@ public enum EpdBitmapEngine {
     ]
 
     /// Strictly parses the `image_g1650_bits` array initializer from a StreamDeck_Bitmap.h file.
-    /// Skips C/C++ comments and requires exactly 48,000 valid 8-bit hex literals (`0x00`..`0xff`).
+    /// Normalizes line endings, strips all C/C++ comments before matching the exact declaration,
+    /// rejects interior empty tokens, and requires exactly 48,000 valid 8-bit hex literals.
     public static func parseHeaderBytes(from headerText: String) -> Data? {
-        guard let symbolRange = headerText.range(of: "image_g1650_bits") else {
+        let stripped = stripAllComments(normalizeLineEndings(headerText))
+
+        guard let initializerBody = extractBitmapInitializerBody(from: stripped) else {
             return nil
         }
 
-        let afterSymbol = headerText[symbolRange.upperBound...]
-        guard let openBrace = afterSymbol.firstIndex(of: "{") else {
-            return nil
+        let trimmedBody = initializerBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty else { return nil }
+
+        // Allow at most one optional trailing comma before `}`, but reject interior empty items (`,,`).
+        let bodyWithoutTrailingComma: Substring
+        if trimmedBody.hasSuffix(",") {
+            bodyWithoutTrailingComma = trimmedBody.dropLast()
+        } else {
+            bodyWithoutTrailingComma = trimmedBody[...]
         }
 
-        let afterOpen = headerText.index(after: openBrace)
-        let strippedBody = stripCommentsUntilClosingBrace(in: headerText[afterOpen...])
-        guard let body = strippedBody else {
+        let rawTokens = bodyWithoutTrailingComma.split(separator: ",", omittingEmptySubsequences: false)
+        guard rawTokens.count == byteCount else {
             return nil
         }
 
         var bytes = [UInt8]()
         bytes.reserveCapacity(byteCount)
 
-        for rawToken in body.split(separator: ",") {
+        for rawToken in rawTokens {
             let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if token.isEmpty {
-                continue
+            guard !token.isEmpty else {
+                return nil
             }
 
             let lower = token.lowercased()
@@ -91,14 +99,8 @@ public enum EpdBitmapEngine {
             }
 
             bytes.append(value)
-            if bytes.count > byteCount {
-                return nil
-            }
         }
 
-        guard bytes.count == byteCount else {
-            return nil
-        }
         return Data(bytes)
     }
 
@@ -300,29 +302,35 @@ public enum EpdBitmapEngine {
 
     // MARK: - Private Helpers
 
-    private static func stripCommentsUntilClosingBrace(in text: Substring) -> String? {
-        let chars = Array(text)
-        var result = ""
-        result.reserveCapacity(min(chars.count, 300_000))
+    private static func normalizeLineEndings(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    private static func stripAllComments(_ text: String) -> String {
+        let scalars = Array(text.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count)
 
         var i = 0
-        let count = chars.count
+        let count = scalars.count
         var inLineComment = false
         var inBlockComment = false
 
         while i < count {
-            let c = chars[i]
+            let s = scalars[i]
             if inLineComment {
-                if c == "\n" {
+                if s == "\n" {
                     inLineComment = false
-                    result.append(c)
+                    out.append(s)
                 }
                 i += 1
                 continue
             }
             if inBlockComment {
-                if c == "*" && i + 1 < count && chars[i + 1] == "/" {
+                if s == "*" && i + 1 < count && scalars[i + 1] == "/" {
                     inBlockComment = false
+                    out.append(" ")
                     i += 2
                 } else {
                     i += 1
@@ -330,27 +338,43 @@ public enum EpdBitmapEngine {
                 continue
             }
 
-            if c == "/" && i + 1 < count {
-                if chars[i + 1] == "/" {
+            if s == "/" && i + 1 < count {
+                if scalars[i + 1] == "/" {
                     inLineComment = true
                     i += 2
                     continue
-                } else if chars[i + 1] == "*" {
+                } else if scalars[i + 1] == "*" {
                     inBlockComment = true
                     i += 2
                     continue
                 }
             }
 
-            if c == "}" {
-                return result
-            }
-
-            result.append(c)
+            out.append(s)
             i += 1
         }
 
-        return nil
+        return String(out)
+    }
+
+    /// Finds an exact `image_g1650_bits[48000] = { ... }` (or `image_g1650_bits[] = { ... }`) declaration
+    /// and returns the text inside `{ ... }`.
+    private static func extractBitmapInitializerBody(from commentFreeText: String) -> Substring? {
+        let pattern = #"\bimage_g1650_bits\s*\[\s*(?:48000)?\s*\]\s*=\s*\{"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: commentFreeText,
+                range: NSRange(commentFreeText.startIndex..<commentFreeText.endIndex, in: commentFreeText)
+              ),
+              let matchRange = Range(match.range, in: commentFreeText) else {
+            return nil
+        }
+
+        let bodyStart = matchRange.upperBound
+        guard let closeBrace = commentFreeText[bodyStart...].firstIndex(of: "}") else {
+            return nil
+        }
+        return commentFreeText[bodyStart..<closeBrace]
     }
 
     private static func renderTo800x480RGBA(_ source: CGImage) -> [UInt8]? {
