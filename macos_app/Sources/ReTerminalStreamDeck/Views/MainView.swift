@@ -216,10 +216,21 @@ struct MainView: View {
                     .foregroundColor(SeeedTheme.textSecondary)
 
                 Toggle(
-                    "Keep in menu bar on close",
+                    "Run in menu bar on close",
                     isOn: Binding(
                         get: { viewModel.config.minimizeToTray },
                         set: { viewModel.setMinimizeToTray($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .foregroundColor(SeeedTheme.textSecondary)
+
+                Toggle(
+                    "Start hidden in menu bar",
+                    isOn: Binding(
+                        get: { viewModel.config.startInMenuBar },
+                        set: { viewModel.setStartInMenuBar($0) }
                     )
                 )
                 .toggleStyle(.checkbox)

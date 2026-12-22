@@ -29,6 +29,7 @@ let package = Package(
             dependencies: ["StreamDeckCore"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("ServiceManagement"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("UserNotifications")

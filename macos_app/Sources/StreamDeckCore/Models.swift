@@ -131,6 +131,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var autoConnectSerial: Bool
     public var lastSerialPort: String
     public var minimizeToTray: Bool
+    public var startInMenuBar: Bool
     public var showNotifications: Bool
     public var useCustomImage: Bool
     public var customImagePath: String
@@ -140,6 +141,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         autoConnectSerial: Bool = true,
         lastSerialPort: String = "AUTO",
         minimizeToTray: Bool = true,
+        startInMenuBar: Bool = false,
         showNotifications: Bool = false,
         useCustomImage: Bool = false,
         customImagePath: String = "",
@@ -148,6 +150,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoConnectSerial = autoConnectSerial
         self.lastSerialPort = lastSerialPort
         self.minimizeToTray = minimizeToTray
+        self.startInMenuBar = startInMenuBar
         self.showNotifications = showNotifications
         self.useCustomImage = useCustomImage
         self.customImagePath = customImagePath
@@ -160,6 +163,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case lastSerialPort
         case lastComPort
         case minimizeToTray
+        case startInMenuBar
         case showNotifications
         case useCustomImage
         case customImagePath
@@ -178,6 +182,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
             self.lastSerialPort = "AUTO"
         }
         self.minimizeToTray = try container.decodeIfPresent(Bool.self, forKey: .minimizeToTray) ?? true
+        self.startInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .startInMenuBar) ?? false
         self.showNotifications = try container.decodeIfPresent(Bool.self, forKey: .showNotifications) ?? false
         let decodedPath = try container.decodeIfPresent(String.self, forKey: .customImagePath) ?? ""
         self.customImagePath = decodedPath
@@ -195,6 +200,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try container.encode(autoConnectSerial, forKey: .autoConnectSerial)
         try container.encode(lastSerialPort, forKey: .lastSerialPort)
         try container.encode(minimizeToTray, forKey: .minimizeToTray)
+        try container.encode(startInMenuBar, forKey: .startInMenuBar)
         try container.encode(showNotifications, forKey: .showNotifications)
         try container.encode(useCustomImage, forKey: .useCustomImage)
         try container.encode(customImagePath, forKey: .customImagePath)
@@ -256,6 +262,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
             autoConnectSerial: true,
             lastSerialPort: "AUTO",
             minimizeToTray: true,
+            startInMenuBar: false,
             showNotifications: false,
             useCustomImage: false,
             customImagePath: "",

@@ -21,11 +21,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var mainWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var statusHeaderItem: NSMenuItem?
+    private var connectToggleItem: NSMenuItem?
+    private var windowToggleItem: NSMenuItem?
+    private var triggerButtonsMenu: NSMenu?
+    private var minimizeToTrayItem: NSMenuItem?
+    private var startInMenuBarItem: NSMenuItem?
+    private var launchAtLoginItem: NSMenuItem?
+    private var appIconImage: NSImage?
     private var viewModel: StreamDeckViewModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        self.appIconImage = loadApplicationIcon()
+        if let appIconImage {
+            NSApp.applicationIconImage = appIconImage
+        }
 
         if Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
@@ -38,7 +48,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         setupStatusBarItem()
         setupMainWindow(viewModel: vm)
 
-        NSApp.activate(ignoringOtherApps: true)
+        if vm.config.startInMenuBar {
+            hideMainWindowToMenuBar(logMessage: "Started silently in macOS menu bar background mode.")
+        } else {
+            showMainWindow()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -64,15 +82,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if viewModel?.config.minimizeToTray == true {
-            sender.orderOut(nil)
-            viewModel?.log(.system, "Minimized to macOS menu bar. Stream Deck buttons remain active.")
+            hideMainWindowToMenuBar(logMessage: "Running in background in the macOS menu bar. Stream Deck buttons remain active.")
             return false
         }
         NSApp.terminate(nil)
         return true
     }
 
-    // MARK: - Window & Menu Setup
+    // MARK: - Window, App Icon & Menu Setup
+
+    private func loadApplicationIcon() -> NSImage? {
+        var candidates: [URL] = []
+        if let icns = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+            candidates.append(icns)
+        }
+        if let png = Bundle.main.url(forResource: "AppIcon", withExtension: "png") {
+            candidates.append(png)
+        }
+
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        candidates.append(contentsOf: [
+            cwd.appendingPathComponent("Resources/AppIcon.icns"),
+            cwd.appendingPathComponent("Resources/AppIcon.png"),
+            cwd.appendingPathComponent("macos_app/Resources/AppIcon.icns"),
+            cwd.appendingPathComponent("macos_app/Resources/AppIcon.png")
+        ])
+
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
+        }
+        return nil
+    }
+
+    /// Draws a crisp 18x18pt monochrome vector Stream Deck keypad icon for the macOS menu bar.
+    /// Marked as a template image so macOS adapts automatically to light/dark menu bars.
+    private func makeMenuBarTemplateIcon() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+
+            let frameRect = NSRect(x: 1.5, y: 2.5, width: 15.0, height: 13.0)
+            let framePath = NSBezierPath(roundedRect: frameRect, xRadius: 3.0, yRadius: 3.0)
+            framePath.lineWidth = 1.4
+            framePath.stroke()
+
+            // 3x4 compact tactile key dots inside the bezel
+            let cols = 4
+            let rows = 3
+            let cellW: CGFloat = 2.2
+            let cellH: CGFloat = 2.0
+            let gapX: CGFloat = 1.1
+            let gapY: CGFloat = 1.2
+            let totalW = CGFloat(cols) * cellW + CGFloat(cols - 1) * gapX
+            let totalH = CGFloat(rows) * cellH + CGFloat(rows - 1) * gapY
+            let startX = frameRect.midX - totalW / 2.0
+            let startY = frameRect.midY - totalH / 2.0
+
+            for r in 0..<rows {
+                for c in 0..<cols {
+                    let rect = NSRect(
+                        x: startX + CGFloat(c) * (cellW + gapX),
+                        y: startY + CGFloat(r) * (cellH + gapY),
+                        width: cellW,
+                        height: cellH
+                    )
+                    NSBezierPath(roundedRect: rect, xRadius: 0.6, yRadius: 0.6).fill()
+                }
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
 
     private func setupMainWindow(viewModel: StreamDeckViewModel) {
         let contentView = MainView(viewModel: viewModel)
@@ -92,20 +176,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()
-        window.makeKeyAndOrderFront(nil)
 
         self.mainWindow = window
     }
 
     private func setupStatusBarItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            if let icon = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "reTerminal Sticky") {
-                icon.isTemplate = true
-                button.image = icon
-            } else {
-                button.title = "SD"
-            }
+            button.image = makeMenuBarTemplateIcon()
+            button.imagePosition = .imageOnly
             button.toolTip = "reTerminal Sticky Stream Deck"
         }
 
@@ -117,15 +196,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(statusHeader)
         self.statusHeaderItem = statusHeader
 
+        let connectToggle = NSMenuItem(title: "Connect", action: #selector(handleToggleConnection), keyEquivalent: "")
+        connectToggle.target = self
+        menu.addItem(connectToggle)
+        self.connectToggleItem = connectToggle
+
         menu.addItem(.separator())
 
-        let openItem = NSMenuItem(title: "Open Manager", action: #selector(handleOpenManager), keyEquivalent: "o")
-        openItem.target = self
-        menu.addItem(openItem)
+        let windowToggle = NSMenuItem(title: "Open Manager", action: #selector(handleToggleWindow), keyEquivalent: "o")
+        windowToggle.target = self
+        menu.addItem(windowToggle)
+        self.windowToggleItem = windowToggle
 
         let imageItem = NSMenuItem(title: "Customize 800×480 Image...", action: #selector(handleOpenImageManager), keyEquivalent: "")
         imageItem.target = self
         menu.addItem(imageItem)
+
+        let triggerParent = NSMenuItem(title: "Trigger Button", action: nil, keyEquivalent: "")
+        let triggerSubmenu = NSMenu(title: "Trigger Button")
+        triggerParent.submenu = triggerSubmenu
+        menu.addItem(triggerParent)
+        self.triggerButtonsMenu = triggerSubmenu
 
         menu.addItem(.separator())
 
@@ -143,6 +234,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         menu.addItem(.separator())
 
+        let minimizeItem = NSMenuItem(title: "Run in Menu Bar on Close", action: #selector(handleToggleMinimizeToTray), keyEquivalent: "")
+        minimizeItem.target = self
+        menu.addItem(minimizeItem)
+        self.minimizeToTrayItem = minimizeItem
+
+        let startHiddenItem = NSMenuItem(title: "Start Hidden in Menu Bar", action: #selector(handleToggleStartInMenuBar), keyEquivalent: "")
+        startHiddenItem.target = self
+        menu.addItem(startHiddenItem)
+        self.startInMenuBarItem = startHiddenItem
+
+        let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(handleToggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        menu.addItem(loginItem)
+        self.launchAtLoginItem = loginItem
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(title: "Quit reTerminal Sticky", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -152,10 +260,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        if let portName = viewModel?.connectedPortShortName {
-            statusHeaderItem?.title = "Status: Connected (\(portName))"
+        guard menu === statusItem?.menu, let vm = viewModel else { return }
+
+        if let portName = vm.connectedPortShortName {
+            statusHeaderItem?.title = "● Connected: \(portName)"
+            connectToggleItem?.title = "Disconnect"
+            connectToggleItem?.isEnabled = true
+            statusItem?.button?.toolTip = "reTerminal Sticky — Connected (\(portName))"
+        } else if vm.isConnecting {
+            statusHeaderItem?.title = "◌ Verifying connection..."
+            connectToggleItem?.title = "Connect"
+            connectToggleItem?.isEnabled = false
+            statusItem?.button?.toolTip = "reTerminal Sticky — Connecting..."
         } else {
-            statusHeaderItem?.title = "Status: Disconnected"
+            statusHeaderItem?.title = "○ Disconnected"
+            connectToggleItem?.title = "Connect"
+            connectToggleItem?.isEnabled = true
+            statusItem?.button?.toolTip = "reTerminal Sticky — Disconnected"
+        }
+
+        let isWindowVisible = mainWindow?.isVisible == true
+        windowToggleItem?.title = isWindowVisible ? "Hide to Menu Bar" : "Open Manager"
+
+        minimizeToTrayItem?.state = vm.config.minimizeToTray ? .on : .off
+        startInMenuBarItem?.state = vm.config.startInMenuBar ? .on : .off
+        launchAtLoginItem?.state = vm.isLaunchAtLoginEnabled ? .on : .off
+        launchAtLoginItem?.isEnabled = vm.isLaunchAtLoginAvailable
+        if !vm.isLaunchAtLoginAvailable {
+            launchAtLoginItem?.toolTip = "Available when running the packaged ReTerminalStreamDeck.app bundle."
+        } else {
+            launchAtLoginItem?.toolTip = nil
+        }
+
+        if let triggerButtonsMenu {
+            triggerButtonsMenu.removeAllItems()
+            for (index, btn) in vm.config.buttons.enumerated() {
+                let title = String(format: "#%02d  %@ (%@)", btn.id, btn.name, btn.actionType.badgeTitle)
+                let btnItem = NSMenuItem(title: title, action: #selector(handleTriggerMenuButton(_:)), keyEquivalent: "")
+                btnItem.target = self
+                btnItem.tag = index
+                triggerButtonsMenu.addItem(btnItem)
+            }
         }
     }
 
@@ -198,20 +343,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.mainMenu = mainMenu
     }
 
-    // MARK: - Actions
+    // MARK: - Window Visibility & Background Policy
 
     private func showMainWindow() {
+        NSApp.setActivationPolicy(.regular)
+        if let appIconImage {
+            NSApp.applicationIconImage = appIconImage
+        }
+        mainWindow?.orderFrontRegardless()
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func handleOpenManager() {
-        showMainWindow()
+    private func hideMainWindowToMenuBar(logMessage: String? = nil) {
+        mainWindow?.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+        if let logMessage {
+            viewModel?.log(.system, logMessage)
+        }
+    }
+
+    // MARK: - Menu Bar Actions
+
+    @objc private func handleToggleWindow() {
+        if mainWindow?.isVisible == true {
+            hideMainWindowToMenuBar(logMessage: "Hidden to macOS menu bar.")
+        } else {
+            showMainWindow()
+        }
+    }
+
+    @objc private func handleToggleConnection() {
+        viewModel?.toggleSerialConnection()
     }
 
     @objc private func handleOpenImageManager() {
         showMainWindow()
         viewModel?.isImageManagerPresented = true
+    }
+
+    @objc private func handleTriggerMenuButton(_ sender: NSMenuItem) {
+        viewModel?.triggerButton(at: sender.tag, source: "Menu Bar")
     }
 
     @objc private func handleRefreshEpd() {
@@ -224,6 +396,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func handleBeep() {
         viewModel?.sendHardwareCommand(.beep)
+    }
+
+    @objc private func handleToggleMinimizeToTray() {
+        guard let vm = viewModel else { return }
+        vm.setMinimizeToTray(!vm.config.minimizeToTray)
+    }
+
+    @objc private func handleToggleStartInMenuBar() {
+        guard let vm = viewModel else { return }
+        vm.setStartInMenuBar(!vm.config.startInMenuBar)
+    }
+
+    @objc private func handleToggleLaunchAtLogin() {
+        guard let vm = viewModel else { return }
+        vm.setLaunchAtLogin(!vm.isLaunchAtLoginEnabled)
     }
 
     @objc private func handleQuit() {

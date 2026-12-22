@@ -15,6 +15,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(cfg.buttons[11].actionType, .mediaControl)
         XCTAssertEqual(cfg.buttons[11].target, MediaAction.playPause.rawValue)
         XCTAssertFalse(cfg.useCustomImage)
+        XCTAssertFalse(cfg.startInMenuBar)
+        XCTAssertTrue(cfg.minimizeToTray)
+    }
+
+    func testStartInMenuBarConfigRoundTripAndDefaultFallback() throws {
+        var cfg = AppConfig.macOSDefaults()
+        cfg.startInMenuBar = true
+        let encoded = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: encoded)
+        XCTAssertTrue(decoded.startInMenuBar)
+
+        let minimalJSON = Data("{\"minimizeToTray\":true}".utf8)
+        let legacyDecoded = try JSONDecoder().decode(AppConfig.self, from: minimalJSON)
+        XCTAssertFalse(legacyDecoded.startInMenuBar)
+        XCTAssertTrue(legacyDecoded.minimizeToTray)
     }
 
     func testWindowsConfigImportMapsComPortToAuto() throws {

@@ -126,5 +126,6 @@
   "lastSerialPort": "AUTO",
   "minimizeToTray": true,
   "showNotifications": false,
+  "startInMenuBar": false,
   "useCustomImage": false
 }

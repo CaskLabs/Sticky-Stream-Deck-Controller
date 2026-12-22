@@ -57,6 +57,34 @@ elif [[ -f "${REPO_ROOT}/windows_app/StreamDeck_Bitmap.h" ]]; then
     cp "${REPO_ROOT}/windows_app/StreamDeck_Bitmap.h" "${RESOURCES_DIR}/StreamDeck_Bitmap.h"
 fi
 
+# Bundle macOS App Icon (rebuild native .icns via iconutil if available, fallback to prebuilt .icns)
+ICON_PNG="${SCRIPT_DIR}/Resources/AppIcon.png"
+ICON_ICNS="${SCRIPT_DIR}/Resources/AppIcon.icns"
+
+if [[ -f "${ICON_PNG}" ]]; then
+    cp "${ICON_PNG}" "${RESOURCES_DIR}/AppIcon.png"
+fi
+
+if [[ -f "${ICON_PNG}" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    ICONSET_TMP="$(mktemp -d)"
+    ICONSET_DIR="${ICONSET_TMP}/AppIcon.iconset"
+    mkdir -p "${ICONSET_DIR}"
+    sips -z 16 16     "${ICON_PNG}" --out "${ICONSET_DIR}/icon_16x16.png" >/dev/null
+    sips -z 32 32     "${ICON_PNG}" --out "${ICONSET_DIR}/icon_16x16@2x.png" >/dev/null
+    sips -z 32 32     "${ICON_PNG}" --out "${ICONSET_DIR}/icon_32x32.png" >/dev/null
+    sips -z 64 64     "${ICON_PNG}" --out "${ICONSET_DIR}/icon_32x32@2x.png" >/dev/null
+    sips -z 128 128   "${ICON_PNG}" --out "${ICONSET_DIR}/icon_128x128.png" >/dev/null
+    sips -z 256 256   "${ICON_PNG}" --out "${ICONSET_DIR}/icon_128x128@2x.png" >/dev/null
+    sips -z 256 256   "${ICON_PNG}" --out "${ICONSET_DIR}/icon_256x256.png" >/dev/null
+    sips -z 512 512   "${ICON_PNG}" --out "${ICONSET_DIR}/icon_256x256@2x.png" >/dev/null
+    sips -z 512 512   "${ICON_PNG}" --out "${ICONSET_DIR}/icon_512x512.png" >/dev/null
+    cp "${ICON_PNG}"  "${ICONSET_DIR}/icon_512x512@2x.png"
+    iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
+    rm -rf "${ICONSET_TMP}"
+elif [[ -f "${ICON_ICNS}" ]]; then
+    cp "${ICON_ICNS}" "${RESOURCES_DIR}/AppIcon.icns"
+fi
+
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,6 +96,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>reTerminal Sticky Stream Deck</string>
     <key>CFBundleExecutable</key>
     <string>ReTerminalStreamDeck</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.seeedstudio.reterminal-sticky-streamdeck</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -82,6 +112,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

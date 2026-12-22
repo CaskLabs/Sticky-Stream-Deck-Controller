@@ -17,7 +17,10 @@ Native macOS companion application for the **Seeed Studio reTerminal Sticky** (E
   - Stream all 48,000 bytes directly to the reTerminal Sticky over USB (`UPLOAD_BITMAP` handshake with `READY_FOR_BITMAP` / `BITMAP_UPLOAD_SUCCESS` verification).
   - Export `StreamDeck_Bitmap.h` for permanent Arduino flashing or export processed 800×480 PNGs.
 - **Hardware Controls**: One-click Full Refresh (`REFRESH`), Fast Partial Refresh (`FAST_REFRESH`), and Buzzer Test (`BEEP`).
-- **Menu Bar Mode**: Optional background menu bar icon so buttons keep working after closing the main window.
+- **True Background Menu Bar Mode & Custom App Icon**:
+  - Includes a Seeed Studio styled macOS app icon (`Resources/AppIcon.icns` / `Resources/AppIcon.png`) and a crisp monochrome template menu bar icon.
+  - Closing the main window hides the Dock icon (`NSApplication.ActivationPolicy.accessory`) and keeps all 15 Stream Deck buttons active silently in the macOS menu bar.
+  - Supports **Start Hidden in Menu Bar**, **Launch at Login** (`SMAppService`), quick Connect/Disconnect, hardware controls, and triggering any of the 15 configured buttons straight from the menu bar.
 
 ## Requirements
 
@@ -55,4 +58,5 @@ swift test
 - **Serial Port & Firmware Verification**: The ESP32-S3 USB CDC device appears under `/dev/cu.usbmodem*`. Keep the port selector on `AUTO` or pick your port manually. Before triggering any actions, the app sends `HELP` and confirms the reTerminal Sticky Stream Deck firmware banner so unrelated serial adapters cannot trigger commands.
 - **Live E-Paper Uploads vs. `REFRESH`**: In the current Arduino firmware (`arduino_firmware/reterminal_sticky_arduino.ino`), `UPLOAD_BITMAP` updates the E-Paper RAM buffer live, while `REFRESH`, `FAST_REFRESH`, or a hardware reboot redraws the flash-compiled `StreamDeck_Bitmap.h`. To make custom artwork permanent across refreshes and reboots, click **Save StreamDeck_Bitmap.h** and reflash the firmware.
 - **Media Playback Keys**: Volume Up, Volume Down, and Mute work immediately. For **Play/Pause**, **Next Track**, and **Previous Track**, grant Accessibility permission under **System Settings → Privacy & Security → Accessibility** (the inspector includes a direct prompt button).
+- **Background Menu Bar & Launch at Login**: Enable **Run in menu bar on close** to hide the Dock icon and keep listening in the menu bar after closing the window. Enable **Start hidden in menu bar** (and **Launch at Login** in the menu bar menu when running `ReTerminalStreamDeck.app`) to start silently in the background.
 - **Configuration Storage & Import**: Settings and custom E-Paper previews are saved in `~/Library/Application Support/ReTerminalStreamDeck/`. You can import an existing `streamdeck_config.json` (including from Windows) via **Import Config...** in the Activity Console bar.

@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreGraphics
 import Foundation
+import ServiceManagement
 import StreamDeckCore
 import UniformTypeIdentifiers
 import UserNotifications
@@ -359,6 +360,7 @@ final class StreamDeckViewModel: ObservableObject {
     func resetDefaults() {
         let preservedPort = config.lastSerialPort
         let preservedTray = config.minimizeToTray
+        let preservedStartInMenuBar = config.startInMenuBar
         let preservedNotifications = config.showNotifications
         let preservedUseCustom = config.useCustomImage
         let preservedImagePath = config.customImagePath
@@ -366,6 +368,7 @@ final class StreamDeckViewModel: ObservableObject {
         config = AppConfig.macOSDefaults()
         config.lastSerialPort = preservedPort
         config.minimizeToTray = preservedTray
+        config.startInMenuBar = preservedStartInMenuBar
         config.showNotifications = preservedNotifications
         config.useCustomImage = preservedUseCustom
         config.customImagePath = preservedImagePath
@@ -381,12 +384,55 @@ final class StreamDeckViewModel: ObservableObject {
         persistConfig()
     }
 
+    func setStartInMenuBar(_ enabled: Bool) {
+        config.startInMenuBar = enabled
+        if enabled && !config.minimizeToTray {
+            config.minimizeToTray = true
+        }
+        persistConfig()
+    }
+
     func setShowNotifications(_ enabled: Bool) {
         config.showNotifications = enabled
         persistConfig()
         if enabled {
             requestNotificationAuthorizationIfBundled()
         }
+    }
+
+    var isLaunchAtLoginAvailable: Bool {
+        isRunningInAppBundle
+    }
+
+    var isLaunchAtLoginEnabled: Bool {
+        guard isRunningInAppBundle else { return false }
+        return SMAppService.mainApp.status == .enabled
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard isRunningInAppBundle else {
+            log(.system, "Launch at Login requires running the packaged ReTerminalStreamDeck.app bundle.")
+            return
+        }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+                log(.config, "Enabled Launch at Login.")
+            } else {
+                try SMAppService.mainApp.unregister()
+                log(.config, "Disabled Launch at Login.")
+            }
+            objectWillChange.send()
+        } catch {
+            let message = "Could not update Launch at Login: \(error.localizedDescription)"
+            log(.error, message)
+            alertMessage = message
+        }
+    }
+
+    func triggerButton(at index: Int, source: String = "Menu Bar") {
+        guard index >= 0, index < config.buttons.count else { return }
+        executeButtonConfig(config.buttons[index], source: source, bypassDebounce: true)
     }
 
     func requestAccessibilityPermission() {
