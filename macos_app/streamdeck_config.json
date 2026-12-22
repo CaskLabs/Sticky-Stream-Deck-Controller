@@ -125,5 +125,6 @@
   "customImagePath": "",
   "lastSerialPort": "AUTO",
   "minimizeToTray": true,
-  "showNotifications": false
+  "showNotifications": false,
+  "useCustomImage": false
 }

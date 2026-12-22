@@ -19,7 +19,13 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 if ! command -v swift >/dev/null 2>&1; then
-    echo "[ERROR] Swift toolchain not found. Install Xcode Command Line Tools:"
+    echo "[ERROR] Swift 5.9+ toolchain not found. Install Xcode Command Line Tools:"
+    echo "        xcode-select --install"
+    exit 1
+fi
+
+if ! command -v codesign >/dev/null 2>&1; then
+    echo "[ERROR] codesign not found. Install Xcode Command Line Tools:"
     echo "        xcode-select --install"
     exit 1
 fi
@@ -44,15 +50,11 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BINARY_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
-# Bundle default bitmap header and preview image if available in the repository
+# Bundle the firmware's factory StreamDeck_Bitmap.h so the preview matches flashed firmware exactly.
 if [[ -f "${REPO_ROOT}/arduino_firmware/StreamDeck_Bitmap.h" ]]; then
     cp "${REPO_ROOT}/arduino_firmware/StreamDeck_Bitmap.h" "${RESOURCES_DIR}/StreamDeck_Bitmap.h"
 elif [[ -f "${REPO_ROOT}/windows_app/StreamDeck_Bitmap.h" ]]; then
     cp "${REPO_ROOT}/windows_app/StreamDeck_Bitmap.h" "${RESOURCES_DIR}/StreamDeck_Bitmap.h"
-fi
-
-if [[ -f "${REPO_ROOT}/windows_app/custom_ui_800x480.png" ]]; then
-    cp "${REPO_ROOT}/windows_app/custom_ui_800x480.png" "${RESOURCES_DIR}/custom_ui_800x480.png"
 fi
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
@@ -88,10 +90,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "[3/3] Ad-hoc signing ${APP_NAME}.app..."
-if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "${BUNDLE_DIR}" >/dev/null 2>&1 || true
-fi
+echo "[3/3] Ad-hoc signing and verifying ${APP_NAME}.app..."
+codesign --force --deep --sign - "${BUNDLE_DIR}"
+codesign --verify --deep --strict "${BUNDLE_DIR}"
 
 echo ""
 echo "====================================================================="

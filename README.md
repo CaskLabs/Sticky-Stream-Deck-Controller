@@ -8,10 +8,10 @@
 [![macOS App: SwiftUI](https://img.shields.io/badge/Host%20App-macOS%20(SwiftUI%20%2F%20macOS%2013%2B)-000000?logo=apple)](macos_app/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE)
 
-Transform your **Seeed Studio reTerminal Sticky** (ESP32-S3) into a standalone, customizable **15-button E-Paper Stream Deck & Macro Controller** for Windows.
+Transform your **Seeed Studio reTerminal Sticky** (ESP32-S3) into a standalone, customizable **15-button E-Paper Stream Deck & Macro Controller** for Windows and macOS.
 ![img](https://github.com/gokuxmaker/Sticky-Stream-Deck-Controller/blob/main/Image_20260918062743_30_7.jpg)
 
-This repository provides both the complete **ESP32-S3 Arduino firmware** (built for **Arduino IDE**) with all hardware drivers, and the standalone **Windows Companion Desktop App** (`ReTerminalStreamDeck.exe`) featuring official Seeed Studio styling, live USB bitmap uploads, and flexible macro/application automation.
+This repository provides the complete **ESP32-S3 Arduino firmware** (built for **Arduino IDE**) with all hardware drivers, the standalone **Windows Companion Desktop App** (`ReTerminalStreamDeck.exe`), and the native **macOS Companion App** (`macos_app/`, SwiftUI + AppKit + IOKit) featuring official Seeed Studio styling, live USB bitmap uploads, and flexible macro/application automation.
 
 ---
 
@@ -447,6 +447,7 @@ reterminal_sticky_arduino/
 │
 ├── arduino_firmware/               # Standalone Arduino IDE firmware package
 ├── windows_app/                    # Standalone Windows app package with source & config
+├── macos_app/                      # Native macOS SwiftUI + AppKit companion app (SwiftPM & build.sh)
 └── final_reterminal_sticky_streamdeck.zip # Standalone complete project ZIP archive
 ```
 
