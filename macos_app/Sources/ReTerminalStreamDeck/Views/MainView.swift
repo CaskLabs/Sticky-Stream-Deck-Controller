@@ -60,17 +60,20 @@ struct MainView: View {
     // MARK: - Top Header Toolbar
 
     private var headerToolbar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("reTerminal Sticky")
-                    .font(.system(size: 18, weight: .bold))
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundColor(SeeedTheme.textPrimary)
-                Text("Seeed Studio Stream Deck Host • 15-Key USB Serial Controller")
+                    .lineLimit(1)
+                Text("Seeed Studio Stream Deck • 15-Key USB Controller")
                     .font(.system(size: 11))
                     .foregroundColor(SeeedTheme.textSecondary)
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 8)
 
             // Connection Status Indicator
             HStack(spacing: 6) {
@@ -82,6 +85,7 @@ struct MainView: View {
                     .foregroundColor(viewModel.isConnected ? SeeedTheme.seeedGreen : SeeedTheme.textSecondary)
                     .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
 
             // Serial Port Picker
             HStack(spacing: 4) {
@@ -98,7 +102,7 @@ struct MainView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(width: 155)
+                .frame(width: 130)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .background(SeeedTheme.bgInput)
@@ -121,6 +125,7 @@ struct MainView: View {
                 viewModel.toggleSerialConnection()
             }
             .buttonStyle(SeeedButtonStyle(variant: viewModel.isConnected ? .danger : .primary))
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(viewModel.isConnecting)
 
             Button {
@@ -129,6 +134,7 @@ struct MainView: View {
                 Label("800×480 E-Paper Image", systemImage: "photo")
             }
             .buttonStyle(SeeedButtonStyle(variant: .primary))
+            .fixedSize(horizontal: true, vertical: false)
 
             HStack(spacing: 6) {
                 Button {
@@ -137,6 +143,7 @@ struct MainView: View {
                     Label("Refresh", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
+                .fixedSize(horizontal: true, vertical: false)
                 .help("Full E-Paper refresh (redraws flash firmware bitmap)")
 
                 Button {
@@ -145,6 +152,7 @@ struct MainView: View {
                     Label("Fast", systemImage: "bolt.fill")
                 }
                 .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
+                .fixedSize(horizontal: true, vertical: false)
                 .help("Fast partial E-Paper refresh (redraws flash firmware bitmap)")
 
                 Button {
@@ -153,10 +161,11 @@ struct MainView: View {
                     Label("Buzzer", systemImage: "bell.fill")
                 }
                 .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
+                .fixedSize(horizontal: true, vertical: false)
                 .help("Play test tone on reTerminal buzzer")
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .background(SeeedTheme.bgHeader)
     }
@@ -335,6 +344,7 @@ struct SeeedButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let colors = palette(pressed: configuration.isPressed)
         return configuration.label
+            .lineLimit(1)
             .font(.system(size: compact ? 11.5 : 12.5, weight: .semibold))
             .foregroundColor(colors.fg)
             .padding(.horizontal, compact ? 10 : 14)
