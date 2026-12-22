@@ -4,12 +4,19 @@ import SwiftUI
 struct ButtonInspectorView: View {
     @ObservedObject var viewModel: StreamDeckViewModel
 
+    private var draftBinding: Binding<ButtonDraft> {
+        Binding(
+            get: { viewModel.currentDraft },
+            set: { viewModel.currentDraft = $0 }
+        )
+    }
+
     private var targetLabel: String {
-        switch viewModel.draftActionType {
+        switch viewModel.currentDraft.actionType {
         case .launchApp:
             return "Application Path or Name"
         case .openUrl:
-            return "Website URL (e.g. https://...)"
+            return "Website URL (e.g. https://... or mailto:...)"
         case .mediaControl:
             return "Media Shortcut Function"
         case .runCommand:
@@ -18,7 +25,7 @@ struct ButtonInspectorView: View {
     }
 
     private var targetPlaceholder: String {
-        switch viewModel.draftActionType {
+        switch viewModel.currentDraft.actionType {
         case .launchApp:
             return "/Applications/Visual Studio Code.app"
         case .openUrl:
@@ -31,8 +38,8 @@ struct ButtonInspectorView: View {
     }
 
     private var needsAccessibilityForDraft: Bool {
-        guard viewModel.draftActionType == .mediaControl else { return false }
-        switch viewModel.draftMediaAction {
+        guard viewModel.currentDraft.actionType == .mediaControl else { return false }
+        switch viewModel.currentDraft.mediaAction {
         case .playPause, .nextTrack, .prevTrack:
             return !viewModel.hasAccessibilityPermission
         case .volUp, .volDown, .mute:
@@ -72,13 +79,17 @@ struct ButtonInspectorView: View {
 
                 // Button Name
                 InspectorField(label: "Button Name") {
-                    TextField("", text: $viewModel.draftName, prompt: Text("e.g. VS Code").foregroundColor(SeeedTheme.textMuted))
-                        .textFieldStyle(SeeedTextFieldStyle())
+                    TextField(
+                        "",
+                        text: draftBinding.name,
+                        prompt: Text("e.g. VS Code").foregroundColor(SeeedTheme.textMuted)
+                    )
+                    .textFieldStyle(SeeedTextFieldStyle())
                 }
 
                 // Action Type
                 InspectorField(label: "Action Type") {
-                    Picker("", selection: $viewModel.draftActionType) {
+                    Picker("", selection: draftBinding.actionType) {
                         ForEach(ActionType.allCases) { type in
                             Text(type.displayName).tag(type)
                         }
@@ -96,10 +107,10 @@ struct ButtonInspectorView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
 
-                // Target / Media Action
+                // Target / Media Action (stored separately per action type)
                 InspectorField(label: targetLabel) {
-                    if viewModel.draftActionType == .mediaControl {
-                        Picker("", selection: $viewModel.draftMediaAction) {
+                    if viewModel.currentDraft.actionType == .mediaControl {
+                        Picker("", selection: draftBinding.mediaAction) {
                             ForEach(MediaAction.allCases) { media in
                                 Text("\(media.displayName) (\(media.rawValue))").tag(media)
                             }
@@ -119,12 +130,12 @@ struct ButtonInspectorView: View {
                         HStack(spacing: 8) {
                             TextField(
                                 "",
-                                text: $viewModel.draftTarget,
+                                text: draftBinding.activeTarget,
                                 prompt: Text(targetPlaceholder).foregroundColor(SeeedTheme.textMuted)
                             )
                             .textFieldStyle(SeeedTextFieldStyle())
 
-                            if viewModel.draftActionType == .launchApp {
+                            if viewModel.currentDraft.actionType == .launchApp {
                                 Button("Browse") {
                                     viewModel.browseForApplication()
                                 }
@@ -159,29 +170,39 @@ struct ButtonInspectorView: View {
                     )
                 }
 
-                if viewModel.draftActionType == .launchApp || viewModel.draftActionType == .runCommand {
+                if viewModel.currentDraft.actionType == .launchApp || viewModel.currentDraft.actionType == .runCommand {
                     InspectorField(label: "Arguments (Optional)") {
                         TextField(
                             "",
-                            text: $viewModel.draftArguments,
+                            text: draftBinding.arguments,
                             prompt: Text("Optional CLI flags or arguments").foregroundColor(SeeedTheme.textMuted)
                         )
                         .textFieldStyle(SeeedTextFieldStyle())
                     }
 
                     InspectorField(label: "Working Directory (Optional)") {
-                        HStack(spacing: 8) {
-                            TextField(
-                                "",
-                                text: $viewModel.draftWorkingDir,
-                                prompt: Text("~/Projects").foregroundColor(SeeedTheme.textMuted)
-                            )
-                            .textFieldStyle(SeeedTextFieldStyle())
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                TextField(
+                                    "",
+                                    text: draftBinding.workingDir,
+                                    prompt: Text("~/Projects").foregroundColor(SeeedTheme.textMuted)
+                                )
+                                .textFieldStyle(SeeedTextFieldStyle())
+                                .disabled(viewModel.isDraftTargetingAppBundle)
 
-                            Button("Browse") {
-                                viewModel.browseForWorkingDirectory()
+                                Button("Browse") {
+                                    viewModel.browseForWorkingDirectory()
+                                }
+                                .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
+                                .disabled(viewModel.isDraftTargetingAppBundle)
                             }
-                            .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
+
+                            if viewModel.isDraftTargetingAppBundle {
+                                Text("Working directory applies to executables and shell commands, not macOS .app bundles.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(SeeedTheme.textMuted)
+                            }
                         }
                     }
                 }
@@ -204,6 +225,13 @@ struct ButtonInspectorView: View {
                     .buttonStyle(SeeedButtonStyle(variant: .secondary))
                 }
                 .padding(.top, 8)
+
+                if viewModel.hasUnsavedInspectorChanges {
+                    Button("Discard Unsaved Changes") {
+                        viewModel.discardCurrentButtonDraft()
+                    }
+                    .buttonStyle(SeeedButtonStyle(variant: .ghost, compact: true))
+                }
             }
             .padding(20)
         }

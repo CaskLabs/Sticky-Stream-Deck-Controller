@@ -7,6 +7,7 @@ struct KeyTileView: View {
     let button: ButtonConfig
     let thumbnail: NSImage?
     let isSelected: Bool
+    let hasUnsavedChanges: Bool
     let onSelect: () -> Void
 
     @State private var isHovered = false
@@ -41,6 +42,12 @@ struct KeyTileView: View {
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(isSelected ? SeeedTheme.seeedGreen : SeeedTheme.textSecondary)
                     Spacer()
+                    if hasUnsavedChanges {
+                        Circle()
+                            .fill(SeeedTheme.accentAmber)
+                            .frame(width: 7, height: 7)
+                            .help("Unsaved changes")
+                    }
                 }
 
                 Spacer(minLength: 0)

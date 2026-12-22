@@ -90,6 +90,11 @@ struct MainView: View {
                     ForEach(viewModel.availablePorts) { port in
                         Text(port.displayName).tag(port.path)
                     }
+                    if viewModel.selectedPortOption != "AUTO",
+                       !viewModel.availablePorts.contains(where: { $0.path == viewModel.selectedPortOption }) {
+                        Text("\(URL(fileURLWithPath: viewModel.selectedPortOption).lastPathComponent) (Offline)")
+                            .tag(viewModel.selectedPortOption)
+                    }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
@@ -132,7 +137,7 @@ struct MainView: View {
                     Label("Refresh", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
-                .help("Full E-Paper refresh to clear ghosting")
+                .help("Full E-Paper refresh (redraws flash firmware bitmap)")
 
                 Button {
                     viewModel.sendHardwareCommand(.fastRefresh)
@@ -140,7 +145,7 @@ struct MainView: View {
                     Label("Fast", systemImage: "bolt.fill")
                 }
                 .buttonStyle(SeeedButtonStyle(variant: .secondary, compact: true))
-                .help("Fast partial E-Paper refresh")
+                .help("Fast partial E-Paper refresh (redraws flash firmware bitmap)")
 
                 Button {
                     viewModel.sendHardwareCommand(.beep)
@@ -161,7 +166,7 @@ struct MainView: View {
             return "Connected: \(port)"
         }
         if viewModel.isConnecting {
-            return "Connecting..."
+            return "Verifying..."
         }
         return "Disconnected"
     }
@@ -184,7 +189,8 @@ struct MainView: View {
                                     index: index,
                                     button: viewModel.config.buttons[index],
                                     thumbnail: viewModel.buttonThumbnails[index],
-                                    isSelected: viewModel.selectedButtonIndex == index
+                                    isSelected: viewModel.selectedButtonIndex == index,
+                                    hasUnsavedChanges: viewModel.hasUnsavedChanges(for: index)
                                 ) {
                                     viewModel.selectButton(index)
                                 }
@@ -232,6 +238,11 @@ struct MainView: View {
                 .foregroundColor(SeeedTheme.textSecondary)
 
                 Spacer()
+
+                Button("Import Config...") {
+                    viewModel.importConfigFromPanel()
+                }
+                .buttonStyle(SeeedButtonStyle(variant: .ghost, compact: true))
 
                 Button("Clear") {
                     viewModel.clearLogs()

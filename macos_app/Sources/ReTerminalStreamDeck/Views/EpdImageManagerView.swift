@@ -7,6 +7,10 @@ struct EpdImageManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showHitboxOverlay = false
 
+    private var isBusy: Bool {
+        viewModel.isUploadingBitmap || viewModel.isProcessingImage
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -43,6 +47,7 @@ struct EpdImageManagerView: View {
                     Label("Choose 800×480 Image...", systemImage: "photo.on.rectangle")
                 }
                 .buttonStyle(SeeedButtonStyle(variant: .primary))
+                .disabled(viewModel.isUploadingBitmap)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -122,6 +127,9 @@ struct EpdImageManagerView: View {
                 if viewModel.isUploadingBitmap {
                     ProgressView(value: viewModel.uploadProgress, total: 1.0)
                         .tint(SeeedTheme.seeedGreen)
+                } else if viewModel.isProcessingImage {
+                    ProgressView()
+                        .controlSize(.small)
                 }
 
                 if !viewModel.imageStatusMessage.isEmpty {
@@ -137,7 +145,7 @@ struct EpdImageManagerView: View {
                         Label("Upload to reTerminal", systemImage: "bolt.fill")
                     }
                     .buttonStyle(SeeedButtonStyle(variant: .primary))
-                    .disabled(!viewModel.isConnected || viewModel.isUploadingBitmap || viewModel.masterBitmap == nil)
+                    .disabled(!viewModel.isConnected || isBusy || viewModel.masterBitmap == nil)
 
                     Button {
                         viewModel.saveBitmapHeaderWithPanel()
@@ -145,7 +153,7 @@ struct EpdImageManagerView: View {
                         Label("Save StreamDeck_Bitmap.h", systemImage: "doc.text.fill")
                     }
                     .buttonStyle(SeeedButtonStyle(variant: .secondary))
-                    .disabled(viewModel.masterBitmap == nil)
+                    .disabled(isBusy || viewModel.masterBitmap == nil)
 
                     Button {
                         viewModel.exportPNGWithPanel()
@@ -153,7 +161,7 @@ struct EpdImageManagerView: View {
                         Label("Export PNG", systemImage: "square.and.arrow.up")
                     }
                     .buttonStyle(SeeedButtonStyle(variant: .ghost))
-                    .disabled(viewModel.masterBitmap == nil)
+                    .disabled(isBusy || viewModel.masterBitmap == nil)
 
                     Button {
                         viewModel.resetBitmapToDefault()
@@ -161,6 +169,7 @@ struct EpdImageManagerView: View {
                         Label("Reset Default", systemImage: "arrow.counterclockwise")
                     }
                     .buttonStyle(SeeedButtonStyle(variant: .ghost))
+                    .disabled(viewModel.isUploadingBitmap)
 
                     Spacer()
 
@@ -168,6 +177,7 @@ struct EpdImageManagerView: View {
                         dismiss()
                     }
                     .buttonStyle(SeeedButtonStyle(variant: .ghost))
+                    .disabled(viewModel.isUploadingBitmap)
                 }
             }
             .padding(.horizontal, 20)
