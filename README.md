@@ -5,6 +5,7 @@
 [![Touch: Capacitive GT911](https://img.shields.io/badge/Touch-Goodix%20GT911%20I2C-green)](#1-hardware-pinout-reference)
 [![Arduino IDE](https://img.shields.io/badge/Arduino%20IDE-v2.x%20%2F%20v1.8-00979D?logo=arduino)](reterminal_sticky_arduino.ino)
 [![Windows App: .NET 4.0](https://img.shields.io/badge/Host%20App-Windows%20(.NET%204.0%20%2F%20C%23)-0078D7?logo=windows)](windows_app/)
+[![macOS App: SwiftUI](https://img.shields.io/badge/Host%20App-macOS%20(SwiftUI%20%2F%20macOS%2013%2B)-000000?logo=apple)](macos_app/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE)
 
 Transform your **Seeed Studio reTerminal Sticky** (ESP32-S3) into a standalone, customizable **15-button E-Paper Stream Deck & Macro Controller** for Windows.
@@ -371,6 +372,20 @@ In the top-right corner of the app, three utility buttons let you test and maint
    - Check **`Desktop notifications`**: Displays balloon notifications whenever a key is pressed.
 2. To restore the window, double-click the **reTerminal Sticky** icon in the Windows notification area or right-click and choose **Open Stream Deck**.
 3. To exit the app completely, right-click the tray icon and select **Exit**.
+
+---
+
+## 🍎 macOS Companion App
+
+A native **macOS Companion App** (SwiftUI + AppKit + IOKit, zero external dependencies, macOS 13+) is available in [`macos_app/`](macos_app/README.md).
+
+```bash
+cd macos_app
+./build.sh
+open ReTerminalStreamDeck.app
+```
+
+It supports the full 15-button USB CDC serial protocol (`/dev/cu.usbmodem*` at 115200 baud), macOS app launching (`.app` bundles & executables), URLs, media & volume controls, shell commands, menu bar background mode, and live 800×480 Floyd-Steinberg E-Paper bitmap uploading.
 
 ---
 

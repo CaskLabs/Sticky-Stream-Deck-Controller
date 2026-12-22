@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+ReTerminalStreamDeck.app/
+.DS_Store

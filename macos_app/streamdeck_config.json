@@ -1,0 +1,129 @@
+{
+  "autoConnectSerial": true,
+  "buttons": [
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 1,
+      "name": "Discord",
+      "target": "/Applications/Discord.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "OpenUrl",
+      "arguments": "",
+      "id": 2,
+      "name": "WhatsApp",
+      "target": "https://web.whatsapp.com",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 3,
+      "name": "Autodesk / CAD",
+      "target": "",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 4,
+      "name": "Google Chrome",
+      "target": "/Applications/Google Chrome.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 5,
+      "name": "Brave Browser",
+      "target": "/Applications/Brave Browser.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 6,
+      "name": "Inkscape",
+      "target": "/Applications/Inkscape.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 7,
+      "name": "Visual Studio Code",
+      "target": "/Applications/Visual Studio Code.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 8,
+      "name": "DaVinci Resolve",
+      "target": "/Applications/DaVinci Resolve/DaVinci Resolve.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 9,
+      "name": "KiCad",
+      "target": "/Applications/KiCad/KiCad.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "LaunchApp",
+      "arguments": "",
+      "id": 10,
+      "name": "WeChat",
+      "target": "/Applications/WeChat.app",
+      "workingDir": ""
+    },
+    {
+      "actionType": "MediaControl",
+      "arguments": "",
+      "id": 11,
+      "name": "Previous Track",
+      "target": "PREV_TRACK",
+      "workingDir": ""
+    },
+    {
+      "actionType": "MediaControl",
+      "arguments": "",
+      "id": 12,
+      "name": "Play / Pause",
+      "target": "PLAY_PAUSE",
+      "workingDir": ""
+    },
+    {
+      "actionType": "MediaControl",
+      "arguments": "",
+      "id": 13,
+      "name": "Next Track",
+      "target": "NEXT_TRACK",
+      "workingDir": ""
+    },
+    {
+      "actionType": "MediaControl",
+      "arguments": "",
+      "id": 14,
+      "name": "Volume Down",
+      "target": "VOL_DOWN",
+      "workingDir": ""
+    },
+    {
+      "actionType": "MediaControl",
+      "arguments": "",
+      "id": 15,
+      "name": "Volume Up",
+      "target": "VOL_UP",
+      "workingDir": ""
+    }
+  ],
+  "customImagePath": "",
+  "lastSerialPort": "AUTO",
+  "minimizeToTray": true,
+  "showNotifications": false
+}
