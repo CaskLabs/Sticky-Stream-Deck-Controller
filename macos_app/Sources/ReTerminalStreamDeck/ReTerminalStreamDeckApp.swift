@@ -33,9 +33,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         self.appIconImage = loadApplicationIcon()
-        if let appIconImage {
-            NSApp.applicationIconImage = appIconImage
-        }
 
         if Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
@@ -91,29 +88,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: - Window, App Icon & Menu Setup
 
-    private func loadApplicationIcon() -> NSImage? {
+    private func loadApplicationIcon() -> NSImage {
         var candidates: [URL] = []
-        if let icns = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
-            candidates.append(icns)
-        }
+
+        // 1. Packaged .app Contents/Resources (prefer PNG for reliable NSImage runtime rendering, then ICNS)
         if let png = Bundle.main.url(forResource: "AppIcon", withExtension: "png") {
             candidates.append(png)
         }
+        if let icns = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+            candidates.append(icns)
+        }
 
+        // 2. SwiftPM generated resource bundle (works for `swift run`, Xcode, and copied .app bundles without crashing)
+        let spmBundleName = "ReTerminalStreamDeck_ReTerminalStreamDeck.bundle"
+        let bundleSearchDirs: [URL?] = [
+            Bundle.main.resourceURL,
+            Bundle.main.bundleURL,
+            Bundle.main.executableURL?.deletingLastPathComponent()
+        ]
+        for dir in bundleSearchDirs.compactMap({ $0 }) {
+            let bundleURL = dir.appendingPathComponent(spmBundleName)
+            if let resourceBundle = Bundle(url: bundleURL) {
+                if let png = resourceBundle.url(forResource: "AppIcon", withExtension: "png") {
+                    candidates.append(png)
+                }
+                if let icns = resourceBundle.url(forResource: "AppIcon", withExtension: "icns") {
+                    candidates.append(icns)
+                }
+            }
+        }
+
+        // 3. Working directory & repository relative paths
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         candidates.append(contentsOf: [
-            cwd.appendingPathComponent("Resources/AppIcon.icns"),
-            cwd.appendingPathComponent("Resources/AppIcon.png"),
-            cwd.appendingPathComponent("macos_app/Resources/AppIcon.icns"),
-            cwd.appendingPathComponent("macos_app/Resources/AppIcon.png")
+            cwd.appendingPathComponent("Sources/ReTerminalStreamDeck/Resources/AppIcon.png"),
+            cwd.appendingPathComponent("Sources/ReTerminalStreamDeck/Resources/AppIcon.icns"),
+            cwd.appendingPathComponent("macos_app/Sources/ReTerminalStreamDeck/Resources/AppIcon.png"),
+            cwd.appendingPathComponent("macos_app/Sources/ReTerminalStreamDeck/Resources/AppIcon.icns")
         ])
 
         for url in candidates where FileManager.default.fileExists(atPath: url.path) {
-            if let image = NSImage(contentsOf: url) {
+            if let image = NSImage(contentsOf: url), image.isValid {
                 return image
             }
         }
-        return nil
+
+        return makeFallbackAppIcon()
+    }
+
+    /// Programmatic Seeed Studio fallback icon if external resource files are unavailable.
+    private func makeFallbackAppIcon() -> NSImage {
+        let size = NSSize(width: 512, height: 512)
+        return NSImage(size: size, flipped: false) { _ in
+            let bodyRect = NSRect(x: 50, y: 50, width: 412, height: 412)
+            let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: 92, yRadius: 92)
+            let gradient = NSGradient(
+                starting: NSColor(red: 12 / 255, green: 74 / 255, blue: 92 / 255, alpha: 1),
+                ending: NSColor(red: 8 / 255, green: 24 / 255, blue: 32 / 255, alpha: 1)
+            )
+            gradient?.draw(in: bodyPath, angle: -90)
+
+            let screenRect = NSRect(x: 85, y: 130, width: 342, height: 232)
+            NSColor(red: 226 / 255, green: 234 / 255, blue: 231 / 255, alpha: 1).setFill()
+            NSBezierPath(roundedRect: screenRect, xRadius: 22, yRadius: 22).fill()
+
+            let padX: CGFloat = 14
+            let padY: CGFloat = 14
+            let gap: CGFloat = 9
+            let keyW = (screenRect.width - padX * 2 - gap * 4) / 5
+            let keyH = (screenRect.height - padY * 2 - gap * 2) / 3
+            for row in 0..<3 {
+                for col in 0..<5 {
+                    let x = screenRect.minX + padX + CGFloat(col) * (keyW + gap)
+                    let y = screenRect.maxY - padY - keyH - CGFloat(row) * (keyH + gap)
+                    let keyRect = NSRect(x: x, y: y, width: keyW, height: keyH)
+                    if row == 0 && col == 0 {
+                        NSColor(red: 143 / 255, green: 195 / 255, blue: 31 / 255, alpha: 1).setFill()
+                    } else {
+                        NSColor(red: 16 / 255, green: 34 / 255, blue: 42 / 255, alpha: 1).setFill()
+                    }
+                    NSBezierPath(roundedRect: keyRect, xRadius: 11, yRadius: 11).fill()
+                }
+            }
+            return true
+        }
     }
 
     /// Draws a crisp 18x18pt monochrome vector Stream Deck keypad icon for the macOS menu bar.
@@ -345,11 +403,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: - Window Visibility & Background Policy
 
+    private func applyDockIcon() {
+        guard let appIconImage else { return }
+        NSApp.applicationIconImage = appIconImage
+        NSApp.dockTile.display()
+        // Re-apply on the next runloop turn so the Dock updates after transitioning from .accessory -> .regular.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let icon = self.appIconImage else { return }
+            NSApp.applicationIconImage = icon
+            NSApp.dockTile.display()
+        }
+    }
+
     private func showMainWindow() {
         NSApp.setActivationPolicy(.regular)
-        if let appIconImage {
-            NSApp.applicationIconImage = appIconImage
-        }
+        applyDockIcon()
         mainWindow?.orderFrontRegardless()
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

@@ -18,7 +18,7 @@ Native macOS companion application for the **Seeed Studio reTerminal Sticky** (E
   - Export `StreamDeck_Bitmap.h` for permanent Arduino flashing or export processed 800×480 PNGs.
 - **Hardware Controls**: One-click Full Refresh (`REFRESH`), Fast Partial Refresh (`FAST_REFRESH`), and Buzzer Test (`BEEP`).
 - **True Background Menu Bar Mode & Custom App Icon**:
-  - Includes a Seeed Studio styled macOS app icon (`Resources/AppIcon.icns` / `Resources/AppIcon.png`) and a crisp monochrome template menu bar icon.
+  - Includes a Seeed Studio styled macOS app icon (`Sources/ReTerminalStreamDeck/Resources/AppIcon.icns` / `AppIcon.png`) and a crisp monochrome template menu bar icon.
   - Closing the main window hides the Dock icon (`NSApplication.ActivationPolicy.accessory`) and keeps all 15 Stream Deck buttons active silently in the macOS menu bar.
   - Supports **Start Hidden in Menu Bar**, **Launch at Login** (`SMAppService`), quick Connect/Disconnect, hardware controls, and triggering any of the 15 configured buttons straight from the menu bar.
 

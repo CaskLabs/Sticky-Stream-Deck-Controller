@@ -32,7 +32,7 @@ fi
 
 cd "${SCRIPT_DIR}"
 
-echo "[1/3] Compiling Swift release binary..."
+echo "[1/4] Compiling Swift release binary..."
 swift build -c release
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
@@ -43,12 +43,18 @@ if [[ ! -x "${BINARY_PATH}" ]]; then
     exit 1
 fi
 
-echo "[2/3] Packaging ${APP_NAME}.app bundle..."
+echo "[2/4] Packaging ${APP_NAME}.app bundle..."
 rm -rf "${BUNDLE_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp "${BINARY_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
+
+# Copy SwiftPM resource bundle if generated
+SPM_BUNDLE="${BIN_DIR}/${APP_NAME}_${APP_NAME}.bundle"
+if [[ -d "${SPM_BUNDLE}" ]]; then
+    cp -R "${SPM_BUNDLE}" "${RESOURCES_DIR}/"
+fi
 
 # Bundle the firmware's factory StreamDeck_Bitmap.h so the preview matches flashed firmware exactly.
 if [[ -f "${REPO_ROOT}/arduino_firmware/StreamDeck_Bitmap.h" ]]; then
@@ -58,8 +64,8 @@ elif [[ -f "${REPO_ROOT}/windows_app/StreamDeck_Bitmap.h" ]]; then
 fi
 
 # Bundle macOS App Icon (rebuild native .icns via iconutil if available, fallback to prebuilt .icns)
-ICON_PNG="${SCRIPT_DIR}/Resources/AppIcon.png"
-ICON_ICNS="${SCRIPT_DIR}/Resources/AppIcon.icns"
+ICON_PNG="${SCRIPT_DIR}/Sources/ReTerminalStreamDeck/Resources/AppIcon.png"
+ICON_ICNS="${SCRIPT_DIR}/Sources/ReTerminalStreamDeck/Resources/AppIcon.icns"
 
 if [[ -f "${ICON_PNG}" ]]; then
     cp "${ICON_PNG}" "${RESOURCES_DIR}/AppIcon.png"
@@ -83,6 +89,11 @@ if [[ -f "${ICON_PNG}" ]] && command -v sips >/dev/null 2>&1 && command -v iconu
     rm -rf "${ICONSET_TMP}"
 elif [[ -f "${ICON_ICNS}" ]]; then
     cp "${ICON_ICNS}" "${RESOURCES_DIR}/AppIcon.icns"
+fi
+
+if [[ ! -s "${RESOURCES_DIR}/AppIcon.icns" ]]; then
+    echo "[ERROR] AppIcon.icns was not created in ${RESOURCES_DIR}"
+    exit 1
 fi
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
@@ -109,7 +120,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <key>CFBundleShortVersionString</key>
     <string>1.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -122,9 +133,16 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "[3/3] Ad-hoc signing and verifying ${APP_NAME}.app..."
+echo "[3/4] Ad-hoc signing and verifying ${APP_NAME}.app..."
 codesign --force --deep --sign - "${BUNDLE_DIR}"
 codesign --verify --deep --strict "${BUNDLE_DIR}"
+
+echo "[4/4] Refreshing macOS LaunchServices icon registration..."
+touch "${BUNDLE_DIR}"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -f "${BUNDLE_DIR}" >/dev/null 2>&1 || true
+fi
 
 echo ""
 echo "====================================================================="

@@ -27,6 +27,10 @@ let package = Package(
         .executableTarget(
             name: "ReTerminalStreamDeck",
             dependencies: ["StreamDeckCore"],
+            resources: [
+                .copy("Resources/AppIcon.icns"),
+                .copy("Resources/AppIcon.png")
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ServiceManagement"),
