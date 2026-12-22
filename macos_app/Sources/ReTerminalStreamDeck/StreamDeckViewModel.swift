@@ -543,15 +543,23 @@ final class StreamDeckViewModel: ObservableObject {
                 self.isConnecting = false
                 switch result {
                 case .success(let openedPath):
-                    self.connectedPortPath = openedPath
+                    self.connectedPortPath = self.serialManager.currentPortPath
                     self.rejectedAutoPorts.remove(openedPath)
                     self.config.lastSerialPort = openedPath
                     self.persistConfig()
                     self.log(.serial, "Connected and verified reTerminal Sticky on \(openedPath) (115200 baud)")
                 case .failure(let error):
-                    self.connectedPortPath = nil
+                    self.connectedPortPath = self.serialManager.currentPortPath
+                    let isTemporaryCooldown: Bool
+                    if case SerialPortError.deviceSyncCooldown = error {
+                        isTemporaryCooldown = true
+                    } else {
+                        isTemporaryCooldown = false
+                    }
                     if isAutomatic {
-                        self.rejectedAutoPorts.insert(path)
+                        if !isTemporaryCooldown {
+                            self.rejectedAutoPorts.insert(path)
+                        }
                         self.log(.serial, "Skipped \(URL(fileURLWithPath: path).lastPathComponent): \(error.localizedDescription)")
                         if let nextCandidate = remainingAutoCandidates.first {
                             self.connect(
@@ -561,7 +569,9 @@ final class StreamDeckViewModel: ObservableObject {
                                 showAlertIfAllFail: showAlertIfAllFail
                             )
                         } else if showAlertIfAllFail {
-                            self.alertMessage = "No connected serial device responded as reTerminal Sticky Stream Deck firmware."
+                            self.alertMessage = isTemporaryCooldown
+                                ? error.localizedDescription
+                                : "No connected serial device responded as reTerminal Sticky Stream Deck firmware."
                         }
                     } else {
                         self.log(.error, error.localizedDescription)
@@ -573,11 +583,11 @@ final class StreamDeckViewModel: ObservableObject {
     }
 
     private func setupSerialCallbacks() {
-        serialManager.onConnectionChanged = { [weak self] path in
+        serialManager.onConnectionChanged = { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.connectedPortPath = path
-                if path == nil {
+                self.connectedPortPath = self.serialManager.currentPortPath
+                if self.connectedPortPath == nil {
                     self.refreshSerialPorts(triggerAutoConnect: false)
                 }
             }

@@ -98,12 +98,6 @@ private final class ActiveSerialConnection: @unchecked Sendable {
         return !isInvalidated && verified
     }
 
-    var isVerifiedSnapshot: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return verified
-    }
-
     /// Attaches and resumes the read source BEFORE the connection is published to any other thread.
     func attachAndResume(readSource: DispatchSourceRead) {
         lock.lock()
@@ -328,9 +322,11 @@ public final class SerialPortManager: @unchecked Sendable {
 
     private let readQueue = DispatchQueue(label: "com.reterminal.streamdeck.serial.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "com.reterminal.streamdeck.serial.write", qos: .userInitiated)
+    private let callbackQueue = DispatchQueue(label: "com.reterminal.streamdeck.serial.callbacks", qos: .userInitiated)
     private let managerLock = NSLock()
 
     private var activeConnection: ActiveSerialConnection?
+    private var publishedConnectionID: UUID?
     private var pendingClosingConnections: [ActiveSerialConnection] = []
     private var portCooldownUntil: [String: Date] = [:]
     private var lineBuffer = SerialLineBuffer()
@@ -447,6 +443,13 @@ public final class SerialPortManager: @unchecked Sendable {
             // Tear down any active connection and wait for ALL pending closures on this port
             // so TIOCEXCL is guaranteed released before Darwin.open().
             self.teardownActiveConnection(notifyDisconnect: false)
+
+            // Do not probe with HELP while the firmware may still be inside its 8s UPLOAD_BITMAP loop.
+            if verifyFirmware, let cooldownErr = self.cooldownError(forPath: path) {
+                completion(.failure(cooldownErr))
+                return
+            }
+
             guard self.waitForPendingClosures(forPath: path, timeout: 2.5) else {
                 completion(.failure(SerialPortError.portBusy(path: path)))
                 return
@@ -546,18 +549,24 @@ public final class SerialPortManager: @unchecked Sendable {
                 }
             }
 
-            // Re-check connection identity before publishing success (disconnect could have raced during verify).
-            let stillActive: Bool = self.withManagerLock {
-                self.activeConnection?.id == connection.id && connection.isActiveAndVerified
+            // Atomically check connection identity and enqueue connect notifications on serial `callbackQueue`
+            // so a concurrent hangup/disconnect can never be overwritten by a stale connect event.
+            let didPublish: Bool = self.withManagerLock {
+                guard self.activeConnection?.id == connection.id && connection.isActiveAndVerified else {
+                    return false
+                }
+                self.publishedConnectionID = connection.id
+                let callback = self._onConnectionChanged
+                self.callbackQueue.async {
+                    callback?(path)
+                    completion(.success(path))
+                }
+                return true
             }
-            guard stillActive else {
+            if !didPublish {
                 self.teardownIfCurrent(connection, notifyDisconnect: false)
                 completion(.failure(SerialPortError.notConnected))
-                return
             }
-
-            self.onConnectionChanged?(path)
-            completion(.success(path))
         }
     }
 
@@ -841,42 +850,52 @@ public final class SerialPortManager: @unchecked Sendable {
     }
 
     private func teardownActiveConnection(notifyDisconnect: Bool) {
-        let detached: (connection: ActiveSerialConnection?, wasVerified: Bool) = withManagerLock {
+        let detached: ActiveSerialConnection? = withManagerLock {
             guard let conn = activeConnection else {
-                return (nil, false)
+                return nil
             }
             activeConnection = nil
             pendingClosingConnections.append(conn)
-            return (conn, conn.isVerifiedSnapshot)
+            if publishedConnectionID == conn.id {
+                publishedConnectionID = nil
+                if notifyDisconnect {
+                    let callback = _onConnectionChanged
+                    callbackQueue.async {
+                        callback?(nil)
+                    }
+                }
+            }
+            return conn
         }
 
-        guard let conn = detached.connection else { return }
+        guard let conn = detached else { return }
         scheduleCleanupTracking(for: conn)
         conn.invalidate()
-
-        if notifyDisconnect && detached.wasVerified {
-            onConnectionChanged?(nil)
-        }
     }
 
     private func teardownIfCurrent(_ connection: ActiveSerialConnection, notifyDisconnect: Bool) {
-        let wasCurrentAndVerified: (isCurrent: Bool, wasVerified: Bool) = withManagerLock {
+        let wasCurrent: Bool = withManagerLock {
             guard activeConnection?.id == connection.id else {
-                return (false, false)
+                return false
             }
             activeConnection = nil
             pendingClosingConnections.append(connection)
-            return (true, connection.isVerifiedSnapshot)
+            if publishedConnectionID == connection.id {
+                publishedConnectionID = nil
+                if notifyDisconnect {
+                    let callback = _onConnectionChanged
+                    callbackQueue.async {
+                        callback?(nil)
+                    }
+                }
+            }
+            return true
         }
 
-        if wasCurrentAndVerified.isCurrent {
+        if wasCurrent {
             scheduleCleanupTracking(for: connection)
         }
         connection.invalidate()
-
-        if notifyDisconnect && wasCurrentAndVerified.isCurrent && wasCurrentAndVerified.wasVerified {
-            onConnectionChanged?(nil)
-        }
     }
 
     private func scheduleCleanupTracking(for connection: ActiveSerialConnection) {

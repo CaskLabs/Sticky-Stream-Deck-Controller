@@ -484,9 +484,23 @@ final class CoreTests: XCTestCase {
             }
             wait(for: [uploadExp], timeout: 2.0)
 
-            // H4 regression: per-port recovery cooldown persists even across reconnect after missing READY.
+            // H4 regression: verified reconnect must be blocked by per-port cooldown before sending HELP,
+            // and unverified reconnect must still block subsequent commands during cooldown.
             manager.disconnect()
-            let reconnExp = expectation(description: "reconnect case 1")
+
+            let verifiedReconnExp = expectation(description: "verified reconnect blocked during recovery cooldown")
+            manager.connect(to: pty.slavePath, verifyFirmware: true, verificationTimeout: 0.5) { result in
+                if case .failure(let error) = result,
+                   case .deviceSyncCooldown = error as? SerialPortError {
+                    // Expected: did not open port or send HELP during cooldown
+                } else {
+                    XCTFail("Expected deviceSyncCooldown on verified reconnect, got \(result)")
+                }
+                verifiedReconnExp.fulfill()
+            }
+            wait(for: [verifiedReconnExp], timeout: 2.0)
+
+            let reconnExp = expectation(description: "unverified reconnect case 1")
             manager.connect(to: pty.slavePath, verifyFirmware: false) { _ in reconnExp.fulfill() }
             wait(for: [reconnExp], timeout: 2.0)
 
